@@ -1,0 +1,182 @@
+{
+  "language": "unreal",
+  "runtime": "Apple Clang 21.0.0 (UE5 C++20)",
+  "platform": "darwin",
+  "arch": "arm64",
+  "cpu": "Apple M1 Pro",
+  "workload": "PeerUpdate",
+  "categories": [
+    {
+      "id": "encode",
+      "title": "Full Message Encode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 204,
+          "opsPerSec": 4908533,
+          "wireBytes": 366,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 299,
+          "opsPerSec": 3346267,
+          "wireBytes": 341
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 456,
+          "opsPerSec": 2192570,
+          "wireBytes": 803
+        }
+      ]
+    },
+    {
+      "id": "decode",
+      "title": "Full Message Decode Speed",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 423,
+          "opsPerSec": 2361890,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 954,
+          "opsPerSec": 1047984
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 1647,
+          "opsPerSec": 607306
+        }
+      ]
+    },
+    {
+      "id": "lookup_city",
+      "title": "Read a Single Nested Field",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Opaque)",
+          "nsPerOp": 58,
+          "opsPerSec": 17347028,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 418,
+          "opsPerSec": 2392098,
+          "highlight": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 946,
+          "opsPerSec": 1056990
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 1632,
+          "opsPerSec": 612872
+        }
+      ]
+    },
+    {
+      "id": "mutate_sequence",
+      "title": "Selective Single-Field Mutation",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Opaque)",
+          "nsPerOp": 223,
+          "opsPerSec": 4474844,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 641,
+          "opsPerSec": 1560068,
+          "highlight": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 1271,
+          "opsPerSec": 787061
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 2138,
+          "opsPerSec": 467790
+        }
+      ]
+    },
+    {
+      "id": "encode_nested_shift",
+      "title": "Large Embedded Message Encode",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 2438,
+          "opsPerSec": 410210,
+          "wireBytes": 39256,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 27281,
+          "opsPerSec": 36656,
+          "wireBytes": 39227
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 39385,
+          "opsPerSec": 25391,
+          "wireBytes": 39681
+        }
+      ]
+    },
+    {
+      "id": "mutate_embedded_grow",
+      "title": "Embedded Message Growth",
+      "unit": "ns",
+      "results": [
+        {
+          "name": "OmniBuf (Opaque)",
+          "nsPerOp": 876,
+          "opsPerSec": 1141346,
+          "wireBytes": 21935,
+          "highlight": true,
+          "baseline": true
+        },
+        {
+          "name": "OmniBuf (Unreal C++20 Struct)",
+          "nsPerOp": 4687,
+          "opsPerSec": 213334,
+          "wireBytes": 21935,
+          "highlight": true
+        },
+        {
+          "name": "Protobuf (LEB128 Wire)",
+          "nsPerOp": 20677,
+          "opsPerSec": 48362,
+          "wireBytes": 21923
+        },
+        {
+          "name": "JSON",
+          "nsPerOp": 30389,
+          "opsPerSec": 32907,
+          "wireBytes": 23914
+        }
+      ]
+    }
+  ]
+}

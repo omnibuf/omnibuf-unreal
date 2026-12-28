@@ -1,0 +1,12 @@
+build/
+build-san/
+cmake-build-*/
+dist/
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+.DS_Store
+*.o
+*.dSYM/
+compile_commands.json

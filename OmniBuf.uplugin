@@ -1,0 +1,26 @@
+{
+  "FileVersion": 3,
+  "Version": 1,
+  "VersionName": "0.1.0",
+  "FriendlyName": "OmniBuf",
+  "Description": "Self-describing binary serialization runtime and Unreal Engine 5.3+ type adapters for the OmniBuf wire format.",
+  "Category": "Serialization",
+  "CreatedBy": "OmniBuf Contributors",
+  "CreatedByURL": "https://omnibuf.com",
+  "DocsURL": "https://omnibuf.com",
+  "MarketplaceURL": "",
+  "SupportURL": "https://github.com/omnibuf/omnibuf-unreal/issues",
+  "EngineVersion": "5.3.0",
+  "EnabledByDefault": true,
+  "CanContainContent": false,
+  "IsBetaVersion": false,
+  "IsExperimentalVersion": false,
+  "Installed": false,
+  "Modules": [
+    {
+      "Name": "OmniBuf",
+      "Type": "Runtime",
+      "LoadingPhase": "PreDefault"
+    }
+  ]
+}
