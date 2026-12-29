@@ -91,7 +91,7 @@ Result<TArray<uint8>> FOmniBufSaveHelper::SpliceHeaderMetadataOpaque(
     if (!Valid) {
       return Error{Valid.error()};
     }
-    return ToByteArray(Packet);
+    return TryToByteArray(Packet);
   }
 
   auto AppendDirty = [&](std::vector<uint8_t>& Dst, uint32_t FieldNum) -> const char* {
@@ -127,7 +127,7 @@ Result<TArray<uint8>> FOmniBufSaveHelper::SpliceHeaderMetadataOpaque(
   if (!Spliced) {
     return Error{Spliced.error()};
   }
-  return ToByteArray(Spliced.value());
+  return TryToByteArray(Spliced.value());
 }
 
 Result<TArray<uint8>> FOmniBufSaveHelper::SpliceHeaderMetadataOpaque(

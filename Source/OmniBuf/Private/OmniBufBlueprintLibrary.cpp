@@ -748,7 +748,14 @@ bool UOmniBufBlueprintLibrary::EncodeJsonToOmniBuf(const FString& JsonText,
     OutError = Err ? std::move(Err.value()) : FString(TEXT("Failed encoding JSON to OmniBuf"));
     return false;
   }
-  OutPacket = omnibuf::unreal::ToByteArray(EncRes.value());
+  auto ArrRes = omnibuf::unreal::TryToByteArray(EncRes.value());
+  if (!ArrRes) {
+    auto Err = omnibuf::unreal::FromUtf8(ArrRes.error());
+    OutError =
+        Err ? std::move(Err.value()) : FString(TEXT("Encoded OmniBuf packet exceeds INT32_MAX"));
+    return false;
+  }
+  OutPacket = std::move(ArrRes.value());
   return true;
 }
 

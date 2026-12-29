@@ -504,6 +504,121 @@ void TestSimdBulkArraysAndCanonicalFallback() {
   CHECK(Out.Doubles.IsEmpty());
 }
 
+void TestBoundedReserveOnLargeInvalidContainers() {
+  // 1. WireUint TArray claiming 500,000 elements inside a 500,000-byte invalid body (0x08 is a
+  //    reserved varint marker, so element 0 fails immediately): capacity must stay <= 4096.
+  {
+    constexpr size_t kClaimed = 500000;
+    std::vector<uint8_t> ArrBody;
+    ArrBody.reserve(kClaimed + 16);
+    ArrBody.push_back(omnibuf::WireUint);
+    omnibuf::append_varint(ArrBody, kClaimed);
+    ArrBody.insert(ArrBody.end(), kClaimed, 0x08u);  // reserved varint marker -> fails at index 0
+
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 2, omnibuf::WireArray);  // FSimdArrayTestMsg::Uints
+    omnibuf::append_varint(Pkt, ArrBody.size());
+    Pkt.insert(Pkt.end(), ArrBody.begin(), ArrBody.end());
+
+    FSimdArrayTestMsg Out;
+    auto Res = omnibuf::unreal::Unmarshal(Pkt, Out);
+    CHECK(!Res.ok());
+    CHECK(static_cast<size_t>(Out.Uints.Max()) <= omnibuf::kMaxInitialReserve);
+  }
+
+  // 2. WireSint TArray claiming 1,000,000 elements in a tiny 4-byte body: fails before allocation.
+  {
+    std::vector<uint8_t> ArrBody;
+    ArrBody.push_back(omnibuf::WireSint);
+    omnibuf::append_varint(ArrBody, 1000000);
+    ArrBody.push_back(0x01u);
+
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 3, omnibuf::WireArray);  // FSimdArrayTestMsg::Sints
+    omnibuf::append_varint(Pkt, ArrBody.size());
+    Pkt.insert(Pkt.end(), ArrBody.begin(), ArrBody.end());
+
+    FSimdArrayTestMsg Out;
+    auto Res = omnibuf::unreal::Unmarshal(Pkt, Out);
+    CHECK(!Res.ok());
+    CHECK(Out.Sints.Max() == 0);
+  }
+
+  // 3. FString TArray (generic fallback path for count > 64) with 100,000-byte invalid body:
+  //    capacity must stay capped by kMaxInitialReserve (4096).
+  {
+    constexpr size_t kClaimed = 100000;
+    std::vector<uint8_t> ArrBody;
+    ArrBody.reserve(kClaimed + 16);
+    ArrBody.push_back(omnibuf::WireString);
+    omnibuf::append_varint(ArrBody, kClaimed);
+    ArrBody.push_back(0x03u);  // length = 1
+    ArrBody.push_back(0xFFu);  // invalid UTF-8 byte -> fails on element 0
+    ArrBody.insert(ArrBody.end(), kClaimed, 0x00u);
+
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 6, omnibuf::WireArray);  // FAllUnrealTypesMsg::Labels
+    omnibuf::append_varint(Pkt, ArrBody.size());
+    Pkt.insert(Pkt.end(), ArrBody.begin(), ArrBody.end());
+
+    FAllUnrealTypesMsg Out;
+    auto Res = omnibuf::unreal::Unmarshal(Pkt, Out);
+    CHECK(!Res.ok());
+    CHECK(static_cast<size_t>(Out.Labels.Max()) <= omnibuf::kMaxInitialReserve);
+  }
+
+  // 4. TMap<FString, uint64> with 100,000-byte invalid body: capacity must stay <= 4096.
+  {
+    constexpr size_t kClaimed = 100000;
+    std::vector<uint8_t> MapBody;
+    MapBody.reserve(kClaimed + 16);
+    MapBody.push_back(omnibuf::WireString);
+    MapBody.push_back(omnibuf::WireUint);
+    omnibuf::append_varint(MapBody, kClaimed);
+    MapBody.push_back(0x03u);  // key length = 1
+    MapBody.push_back(0xFFu);  // invalid UTF-8 -> fails on entry 0
+    MapBody.insert(MapBody.end(), kClaimed, 0x00u);
+
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 7, omnibuf::WireMap);  // FAllUnrealTypesMsg::Metrics
+    omnibuf::append_varint(Pkt, MapBody.size());
+    Pkt.insert(Pkt.end(), MapBody.begin(), MapBody.end());
+
+    FAllUnrealTypesMsg Out;
+    auto Res = omnibuf::unreal::Unmarshal(Pkt, Out);
+    CHECK(!Res.ok());
+    CHECK(static_cast<size_t>(Out.Metrics.Max()) <= omnibuf::kMaxInitialReserve);
+  }
+
+  // 5. Valid large WireUint/WireSint arrays (> kMaxInitialReserve = 4096) decode cleanly via
+  // chunks.
+  {
+    FSimdArrayTestMsg In;
+    In.Uints.Reserve(5000);
+    In.Sints.Reserve(5000);
+    for (uint32 i = 0; i < 5000; ++i) {
+      In.Uints.Add(i);
+      In.Sints.Add(static_cast<int32>(i) - 2500);
+    }
+    auto Enc = omnibuf::unreal::Marshal(In);
+    CHECK(Enc.ok());
+
+    FSimdArrayTestMsg Out;
+    CHECK(omnibuf::unreal::Unmarshal(Enc.value(), Out).ok());
+    CHECK(Out.Uints == In.Uints);
+    CHECK(Out.Sints == In.Sints);
+  }
+
+  // 6. SizeFitsInt32 / SizeAddFitsInt32 boundary checks.
+  {
+    constexpr size_t kMaxI32 = static_cast<size_t>(std::numeric_limits<int32>::max());
+    CHECK(omnibuf::unreal::SizeFitsInt32(kMaxI32));
+    CHECK(!omnibuf::unreal::SizeFitsInt32(kMaxI32 + 1u));
+    CHECK(omnibuf::unreal::SizeAddFitsInt32(kMaxI32 - 1u, 1u));
+    CHECK(!omnibuf::unreal::SizeAddFitsInt32(kMaxI32, 1u));
+  }
+}
+
 void TestModuleLifecycle() {
   FOmniBufModule Module;
   Module.StartupModule();
@@ -521,6 +636,7 @@ int main() {
   RUN_TEST(TestBlueprintLibraryFunctions);
   RUN_TEST(TestSimdUtf16AsciiBoundaries);
   RUN_TEST(TestSimdBulkArraysAndCanonicalFallback);
+  RUN_TEST(TestBoundedReserveOnLargeInvalidContainers);
   RUN_TEST(TestModuleLifecycle);
 
   std::printf("\nRan %d tests: %d passed, %d failed\n", g_tests_run, g_tests_run - g_tests_failed,

@@ -212,6 +212,7 @@ class TArray {
   TArray(std::initializer_list<ElementType> Init) : Storage_(Init) {}
 
   [[nodiscard]] int32 Num() const noexcept { return static_cast<int32>(Storage_.size()); }
+  [[nodiscard]] int32 Max() const noexcept { return static_cast<int32>(Storage_.capacity()); }
   [[nodiscard]] bool IsEmpty() const noexcept { return Storage_.empty(); }
   [[nodiscard]] ElementType* GetData() noexcept { return Storage_.data(); }
   [[nodiscard]] const ElementType* GetData() const noexcept { return Storage_.data(); }
@@ -296,6 +297,7 @@ class TArray<bool> {
   }
 
   [[nodiscard]] int32 Num() const noexcept { return static_cast<int32>(Storage_.size()); }
+  [[nodiscard]] int32 Max() const noexcept { return static_cast<int32>(Storage_.capacity()); }
   [[nodiscard]] bool IsEmpty() const noexcept { return Storage_.empty(); }
   [[nodiscard]] bool* GetData() noexcept { return reinterpret_cast<bool*>(Storage_.data()); }
   [[nodiscard]] const bool* GetData() const noexcept {
@@ -371,6 +373,7 @@ class TMap {
   }
 
   [[nodiscard]] int32 Num() const noexcept { return static_cast<int32>(Entries_.size()); }
+  [[nodiscard]] int32 Max() const noexcept { return static_cast<int32>(Entries_.capacity()); }
   [[nodiscard]] bool IsEmpty() const noexcept { return Entries_.empty(); }
 
   void Empty(int32 ExpectedNumElements = 0) {

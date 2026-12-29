@@ -13,11 +13,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -113,7 +115,36 @@ namespace omnibuf::unreal {
                                   static_cast<size_t>(Bytes.Num()));
 }
 
+[[nodiscard]] inline constexpr bool SizeFitsInt32(size_t Size) noexcept {
+  return Size <= static_cast<size_t>(std::numeric_limits<int32>::max());
+}
+
+[[nodiscard]] inline constexpr bool SizeAddFitsInt32(size_t Base, size_t Delta) noexcept {
+  constexpr size_t kMaxInt32 = static_cast<size_t>(std::numeric_limits<int32>::max());
+  return Base <= kMaxInt32 && Delta <= kMaxInt32 - Base;
+}
+
+[[nodiscard]] inline Result<TArray<uint8>> TryToByteArray(std::span<const uint8_t> Bytes) {
+  if (!SizeFitsInt32(Bytes.size())) [[unlikely]] {
+    return Error{"omnibuf: byte array size exceeds INT32_MAX"};
+  }
+  TArray<uint8> Out;
+  if (!Bytes.empty()) {
+    Out.SetNumUninitialized(static_cast<int32>(Bytes.size()));
+    std::memcpy(Out.GetData(), Bytes.data(), Bytes.size());
+  }
+  return Out;
+}
+
 [[nodiscard]] inline TArray<uint8> ToByteArray(std::span<const uint8_t> Bytes) {
+  if (!SizeFitsInt32(Bytes.size())) [[unlikely]] {
+#if OMNIBUF_UNREAL_ENGINE
+    checkf(false, TEXT("omnibuf: byte array size exceeds INT32_MAX"));
+    return TArray<uint8>{};
+#else
+    throw std::length_error("omnibuf: byte array size exceeds INT32_MAX");
+#endif
+  }
   TArray<uint8> Out;
   if (!Bytes.empty()) {
     Out.SetNumUninitialized(static_cast<int32>(Bytes.size()));
@@ -216,6 +247,9 @@ namespace omnibuf::unreal {
   OutStr.Reset();
   if (Utf8.empty()) {
     return true;
+  }
+  if (!SizeAddFitsInt32(Utf8.size(), 1u)) [[unlikely]] {
+    return false;
   }
   OutStr.Reserve(static_cast<int32>(Utf8.size()));
   const auto* Bytes = reinterpret_cast<const uint8_t*>(Utf8.data());
@@ -816,6 +850,9 @@ template <typename T>
 // ============================================================================
 
 [[nodiscard]] inline TCHAR* prepare_fstring_write_buffer(FString& OutStr, size_t Len) {
+  if (!SizeAddFitsInt32(Len, 1u)) [[unlikely]] {
+    return nullptr;
+  }
 #if OMNIBUF_UNREAL_ENGINE
   auto& CharArr = OutStr.GetCharArray();
   CharArr.SetNumUninitialized(static_cast<int32>(Len + 1));
@@ -1143,8 +1180,16 @@ template <uint32_t FieldNum>
     out.Reset();
     return {s_res.next_pos, nullptr};
   }
+  if (!SizeAddFitsInt32(s_res.len, 1u)) [[unlikely]] {
+    out.Reset();
+    return {0, "omnibuf: WireString length exceeds INT32_MAX"};
+  }
   if constexpr (sizeof(TCHAR) == 2) {
     TCHAR* Dst = prepare_fstring_write_buffer(out, s_res.len);
+    if (Dst == nullptr) [[unlikely]] {
+      out.Reset();
+      return {0, "omnibuf: WireString length exceeds INT32_MAX"};
+    }
     if (widen_ascii_utf16_simd(s_res.ptr, reinterpret_cast<uint8_t*>(Dst), s_res.len)) [[likely]] {
       return {s_res.next_pos, nullptr};
     }
@@ -1770,6 +1815,8 @@ template <typename ValT, WireOverride Override>
     const auto b_res = read_len_slice_fast(data, pos, 0);
     if (!b_res) [[unlikely]]
       return {0, b_res.err};
+    if (!SizeFitsInt32(b_res.len)) [[unlikely]]
+      return {0, "omnibuf: WireBytes length exceeds INT32_MAX"};
     out.SetNumUninitialized(static_cast<int32>(b_res.len));
     if (b_res.len > 0) {
       std::memcpy(out.GetData(), b_res.ptr, b_res.len);
@@ -1892,6 +1939,9 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       if (body_len - p != hdr.count) [[unlikely]] {
         return "omnibuf: WireArray bool length mismatch";
       }
+      if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+        return "omnibuf: TArray size exceeds INT32_MAX";
+      }
       if (!omnibuf::detail::all_valid_bool_bytes(base + p, hdr.count)) [[unlikely]] {
         return "omnibuf: invalid bool byte in WireArray";
       }
@@ -1902,37 +1952,49 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       return nullptr;
     } else if constexpr (exp_elem_wt == WireUint && (std::integral<Elem> || std::is_enum_v<Elem>) &&
                          !std::is_same_v<Elem, bool>) {
-      field_ref.SetNumUninitialized(static_cast<int32>(old_sz + hdr.count));
-      Elem* out = field_ref.GetData() + old_sz;
-      size_t i = 0;
-      if constexpr (std::is_same_v<Elem, uint32_t>) {
-        const size_t simd_limit = std::min(hdr.count, body_len - p);
-        const size_t n1 = omnibuf::detail::decode_1b_varints_u32(base + p, out, simd_limit);
-        i = n1;
-        p += n1;
+      if (hdr.count > body_len - p) [[unlikely]] {
+        return "omnibuf: truncated WireUint in WireArray";
       }
-      for (; i < hdr.count; ++i) {
-        if (p >= body_len) [[unlikely]] {
-          field_ref.SetNum(old_num);
-          return "omnibuf: truncated WireUint in WireArray";
+      if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+        return "omnibuf: TArray size exceeds INT32_MAX";
+      }
+      size_t decoded = 0;
+      while (decoded < hdr.count) {
+        const size_t chunk = std::min<size_t>(hdr.count - decoded, kMaxInitialReserve);
+        const size_t chunk_start = old_sz + decoded;
+        field_ref.SetNumUninitialized(static_cast<int32>(chunk_start + chunk));
+        Elem* out = field_ref.GetData() + chunk_start;
+        size_t i = 0;
+        if constexpr (std::is_same_v<Elem, uint32_t>) {
+          const size_t simd_limit = std::min(chunk, body_len - p);
+          const size_t n1 = omnibuf::detail::decode_1b_varints_u32(base + p, out, simd_limit);
+          i = n1;
+          p += n1;
         }
-        const uint8_t b0 = base[p];
-        if ((b0 & 1u) != 0) [[likely]] {
-          out[i] = static_cast<Elem>(b0 >> 1);
-          ++p;
-        } else if ((b0 & 2u) != 0 && p + 2 <= body_len) {
-          out[i] = static_cast<Elem>(read_u16_le(base + p) >> 2);
-          p += 2;
-        } else if ((b0 & 4u) != 0 && p + 4 <= body_len) {
-          out[i] = static_cast<Elem>(read_u32_le(base + p) >> 3);
-          p += 4;
-        } else if (b0 == 0 && p + 9 <= body_len) {
-          out[i] = static_cast<Elem>(read_u64_le(base + p + 1));
-          p += 9;
-        } else {
-          field_ref.SetNum(old_num);
-          return "omnibuf: invalid WireUint in WireArray";
+        for (; i < chunk; ++i) {
+          if (p >= body_len) [[unlikely]] {
+            field_ref.SetNum(old_num);
+            return "omnibuf: truncated WireUint in WireArray";
+          }
+          const uint8_t b0 = base[p];
+          if ((b0 & 1u) != 0) [[likely]] {
+            out[i] = static_cast<Elem>(b0 >> 1);
+            ++p;
+          } else if ((b0 & 2u) != 0 && p + 2 <= body_len) {
+            out[i] = static_cast<Elem>(read_u16_le(base + p) >> 2);
+            p += 2;
+          } else if ((b0 & 4u) != 0 && p + 4 <= body_len) {
+            out[i] = static_cast<Elem>(read_u32_le(base + p) >> 3);
+            p += 4;
+          } else if (b0 == 0 && p + 9 <= body_len) {
+            out[i] = static_cast<Elem>(read_u64_le(base + p + 1));
+            p += 9;
+          } else {
+            field_ref.SetNum(old_num);
+            return "omnibuf: invalid WireUint in WireArray";
+          }
         }
+        decoded += chunk;
       }
       if (p != body_len) [[unlikely]] {
         field_ref.SetNum(old_num);
@@ -1941,26 +2003,38 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       return nullptr;
     } else if constexpr (exp_elem_wt == WireSint && (std::integral<Elem> || std::is_enum_v<Elem>) &&
                          !std::is_same_v<Elem, bool>) {
-      field_ref.SetNumUninitialized(static_cast<int32>(old_sz + hdr.count));
-      Elem* out = field_ref.GetData() + old_sz;
-      size_t i = 0;
-      if constexpr (std::is_same_v<Elem, int32_t>) {
-        const size_t simd_limit = std::min(hdr.count, body_len - p);
-        const size_t n1 = omnibuf::detail::decode_1b_varints_i32(base + p, out, simd_limit);
-        i = n1;
-        p += n1;
+      if (hdr.count > body_len - p) [[unlikely]] {
+        return "omnibuf: truncated WireSint in WireArray";
       }
-      for (; i < hdr.count; ++i) {
-        uint64_t v = 0;
-        if (!read_varint_fast(base, body_len, p, v)) [[unlikely]] {
-          field_ref.SetNum(old_num);
-          return "omnibuf: truncated WireSint in WireArray";
+      if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+        return "omnibuf: TArray size exceeds INT32_MAX";
+      }
+      size_t decoded = 0;
+      while (decoded < hdr.count) {
+        const size_t chunk = std::min<size_t>(hdr.count - decoded, kMaxInitialReserve);
+        const size_t chunk_start = old_sz + decoded;
+        field_ref.SetNumUninitialized(static_cast<int32>(chunk_start + chunk));
+        Elem* out = field_ref.GetData() + chunk_start;
+        size_t i = 0;
+        if constexpr (std::is_same_v<Elem, int32_t>) {
+          const size_t simd_limit = std::min(chunk, body_len - p);
+          const size_t n1 = omnibuf::detail::decode_1b_varints_i32(base + p, out, simd_limit);
+          i = n1;
+          p += n1;
         }
-        if constexpr (std::is_enum_v<Elem>) {
-          out[i] = static_cast<Elem>(static_cast<std::underlying_type_t<Elem>>(decode_zigzag(v)));
-        } else {
-          out[i] = static_cast<Elem>(decode_zigzag(v));
+        for (; i < chunk; ++i) {
+          uint64_t v = 0;
+          if (!read_varint_fast(base, body_len, p, v)) [[unlikely]] {
+            field_ref.SetNum(old_num);
+            return "omnibuf: truncated WireSint in WireArray";
+          }
+          if constexpr (std::is_enum_v<Elem>) {
+            out[i] = static_cast<Elem>(static_cast<std::underlying_type_t<Elem>>(decode_zigzag(v)));
+          } else {
+            out[i] = static_cast<Elem>(decode_zigzag(v));
+          }
         }
+        decoded += chunk;
       }
       if (p != body_len) [[unlikely]] {
         field_ref.SetNum(old_num);
@@ -1973,6 +2047,9 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
                           exp_elem_wt == WireFloat32)) {
       if (hdr.count > (body_len - p) / 4 || body_len - p != hdr.count * 4) [[unlikely]] {
         return "omnibuf: invalid 32-bit WireArray length";
+      }
+      if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+        return "omnibuf: TArray size exceeds INT32_MAX";
       }
       field_ref.SetNumUninitialized(static_cast<int32>(old_sz + hdr.count));
       if constexpr (std::endian::native == std::endian::little && sizeof(Elem) == 4) {
@@ -2000,6 +2077,9 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       if (hdr.count > (body_len - p) / 8 || body_len - p != hdr.count * 8) [[unlikely]] {
         return "omnibuf: invalid 64-bit WireArray length";
       }
+      if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+        return "omnibuf: TArray size exceeds INT32_MAX";
+      }
       field_ref.SetNumUninitialized(static_cast<int32>(old_sz + hdr.count));
       if constexpr (std::endian::native == std::endian::little && sizeof(Elem) == 8) {
         if (hdr.count > 0) {
@@ -2021,6 +2101,12 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       return nullptr;
     } else if constexpr (std::is_same_v<Elem, FString>) {
       if (hdr.count <= 64u) [[likely]] {
+        if (hdr.count > body_len - p) [[unlikely]] {
+          return "omnibuf: truncated FString in WireArray";
+        }
+        if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+          return "omnibuf: TArray size exceeds INT32_MAX";
+        }
         field_ref.SetNum(static_cast<int32>(old_sz + hdr.count));
         FString* out = field_ref.GetData() + old_sz;
         for (size_t i = 0; i < hdr.count; ++i) {
@@ -2039,6 +2125,12 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
       }
     } else if constexpr (IsSubMsgLikeV<Elem>) {
       if (hdr.count <= 64u) [[likely]] {
+        if (hdr.count > body_len - p) [[unlikely]] {
+          return "omnibuf: truncated submessage in WireArray";
+        }
+        if (!SizeAddFitsInt32(old_sz, hdr.count)) [[unlikely]] {
+          return "omnibuf: TArray size exceeds INT32_MAX";
+        }
         field_ref.SetNum(static_cast<int32>(old_sz + hdr.count));
         Elem* out = field_ref.GetData() + old_sz;
         for (size_t i = 0; i < hdr.count; ++i) {
@@ -2064,11 +2156,23 @@ template <WireOverride Override, WireOverride KeyOverride, typename SeqT>
     }
   }
 
-  const size_t safe_reserve = std::min<size_t>(hdr.count, body_len);
+  const size_t remaining_bytes = body_len - p;
   if constexpr (IsUnrealArrayV<SeqT>) {
-    field_ref.Reserve(field_ref.Num() + static_cast<int32>(safe_reserve));
+    const size_t cur_sz = static_cast<size_t>(field_ref.Num());
+    if (!SizeAddFitsInt32(cur_sz, hdr.count)) [[unlikely]] {
+      return "omnibuf: TArray size exceeds INT32_MAX";
+    }
+    const size_t target = omnibuf::bounded_reserve_target(
+        static_cast<size_t>(field_ref.Max()), cur_sz, std::min<size_t>(hdr.count, remaining_bytes),
+        kMaxInitialReserve);
+    const size_t capped =
+        std::min<size_t>(target, static_cast<size_t>(std::numeric_limits<int32>::max()));
+    field_ref.Reserve(static_cast<int32>(capped));
   } else {
-    field_ref.reserve(field_ref.size() + safe_reserve);
+    const size_t target = omnibuf::bounded_reserve_target(
+        field_ref.capacity(), field_ref.size(), std::min<size_t>(hdr.count, remaining_bytes),
+        kMaxInitialReserve);
+    field_ref.reserve(target);
   }
 
   for (size_t i = 0; i < hdr.count; ++i) {
@@ -2124,9 +2228,17 @@ template <WireOverride Override, WireOverride KeyOverride, typename MapT>
   if (!state.charge_elements(hdr.count)) [[unlikely]] {
     return "omnibuf: WireMap exceeds max_total_elements";
   }
-  const size_t safe_reserve = std::min<size_t>(hdr.count, body.size());
+  const size_t remaining_bytes = body.size() - hdr.pos;
   if constexpr (IsTMap<MapT>::value) {
-    field_ref.Reserve(field_ref.Num() + static_cast<int32>(safe_reserve));
+    const size_t cur_sz = static_cast<size_t>(field_ref.Num());
+    if (!SizeAddFitsInt32(cur_sz, hdr.count)) [[unlikely]] {
+      return "omnibuf: TMap size exceeds INT32_MAX";
+    }
+    const size_t target = omnibuf::bounded_reserve_target(
+        cur_sz, cur_sz, std::min<size_t>(hdr.count, remaining_bytes), kMaxInitialReserve);
+    const size_t capped =
+        std::min<size_t>(target, static_cast<size_t>(std::numeric_limits<int32>::max()));
+    field_ref.Reserve(static_cast<int32>(capped));
   }
 
   size_t p = hdr.pos;
@@ -3014,6 +3126,9 @@ template <typename T>
   auto Res = MarshalInto(Msg, Scratch, Opts);
   if (!Res) {
     return Res;
+  }
+  if (!SizeFitsInt32(Scratch.size())) [[unlikely]] {
+    return Error{"omnibuf: encoded packet exceeds INT32_MAX"};
   }
   OutBytes.SetNumUninitialized(static_cast<int32>(Scratch.size()));
   if (!Scratch.empty()) {
