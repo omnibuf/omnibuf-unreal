@@ -6,7 +6,7 @@
 DEFINE_LOG_CATEGORY(LogOmniBuf);
 
 void FOmniBufModule::StartupModule() {
-  UE_LOG(LogOmniBuf, Log, TEXT("OmniBuf runtime module initialized (C++20, Spec v1 DRAFT-1)."));
+  UE_LOG(LogOmniBuf, Log, TEXT("OmniBuf runtime module initialized (C++20, Spec v1)."));
 }
 
 void FOmniBufModule::ShutdownModule() {

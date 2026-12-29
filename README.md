@@ -2,11 +2,11 @@
 
 [![CI](https://github.com/omnibuf/omnibuf-unreal/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/omnibuf/omnibuf-unreal/actions/workflows/ci.yml?query=branch%3Amain)
 [![GitHub Release](https://img.shields.io/github/v/release/omnibuf/omnibuf-unreal?label=UE5%20plugin)](https://github.com/omnibuf/omnibuf-unreal/releases/latest)
-[![OmniBuf Spec: v1 DRAFT-1](https://img.shields.io/badge/OmniBuf%20Spec-v1%20DRAFT--1-FF4F18)](https://omnibuf.com/spec)
+[![OmniBuf Spec: v1](https://img.shields.io/badge/OmniBuf%20Spec-v1-FF4F18)](https://omnibuf.com/spec)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
-[![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com)
+[![Website](https://img.shields.io/badge/website-omnibuf.com-111111?style=flat&labelColor=111111&color=D4FF33)](https://omnibuf.com/unreal)
 
-Unreal Engine 5.3+ (C++20) runtime plugin for [OmniBuf Wire Specification v1 DRAFT-1](https://omnibuf.com/spec). Bundles the header-only C++20 OmniBuf runtime alongside native Unreal Engine type adapters, SaveGame Opaque header-hopping helpers, and Blueprint inspection nodes.
+Unreal Engine 5.3+ (C++20) runtime plugin for [OmniBuf Wire Specification v1](https://omnibuf.com/spec). Bundles the header-only C++20 OmniBuf runtime alongside native Unreal Engine type adapters, SaveGame Opaque header-hopping helpers, and Blueprint inspection nodes.
 
 ## Install
 
