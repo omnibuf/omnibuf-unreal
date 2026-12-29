@@ -28,6 +28,9 @@
 #include <vector>
 
 #include "OmniBufUnrealAdapters.h"
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+#include "libprotobuf_peer.hpp"
+#endif
 
 namespace bench_ue {
 
@@ -125,6 +128,15 @@ inline void SinkBytes(const std::vector<uint8_t>& Out) {
   DoNotOptimize(Ptr);
   DoNotOptimize(Sz);
 }
+
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+inline void SinkString(const std::string& Out) {
+  const char* Ptr = Out.data();
+  const size_t Sz = Out.size();
+  DoNotOptimize(Ptr);
+  DoNotOptimize(Sz);
+}
+#endif
 
 inline uint64_t MixU64(uint64_t H, uint64_t V) noexcept {
   H ^= V + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
@@ -253,454 +265,6 @@ FString RepeatAscii(char Ch, size_t Count) {
   std::u16string U16(Count, static_cast<char16_t>(Ch));
   return FString(std::move(U16));
 }
-
-// ============================================================================
-// Protobuf LEB128 Wire Baseline over UE FPeerUpdate (341B canonical proto3)
-// ============================================================================
-
-namespace pb_leb128 {
-
-inline void WriteLeb128(omnibuf::FastWriter& W, uint64_t V) {
-  W.ensure(10);
-  uint8_t* Ptr = W.raw_cur();
-  while (V >= 0x80u) {
-    *Ptr++ = static_cast<uint8_t>((V & 0x7Fu) | 0x80u);
-    V >>= 7;
-  }
-  *Ptr++ = static_cast<uint8_t>(V);
-  W.set_raw_cur(Ptr);
-}
-
-inline size_t Leb128Size(uint64_t V) noexcept {
-  size_t N = 1;
-  while (V >= 0x80u) {
-    V >>= 7;
-    ++N;
-  }
-  return N;
-}
-
-inline uint32_t Zigzag32(int32_t V) noexcept {
-  return (static_cast<uint32_t>(V) << 1) ^ static_cast<uint32_t>(V >> 31);
-}
-
-inline int32_t Unzigzag32(uint32_t V) noexcept {
-  return static_cast<int32_t>((V >> 1) ^ (~(V & 1u) + 1u));
-}
-
-inline size_t FStringUtf8Len(const FString& S) {
-  const int32 Len = S.Len();
-  const TCHAR* Ptr = *S;
-  size_t Bytes = 0;
-  for (int32 i = 0; i < Len; ++i) {
-    const uint16_t Cu = static_cast<uint16_t>(Ptr[i]);
-    if (Cu < 0x80u) [[likely]] {
-      ++Bytes;
-    } else {
-      auto Utf8 = omnibuf::unreal::ToUtf8(S);
-      return Utf8 ? Utf8.value().size() : 0;
-    }
-  }
-  return Bytes;
-}
-
-inline void WriteFStringField(omnibuf::FastWriter& W, uint32_t Fnum, const FString& S) {
-  if (S.IsEmpty())
-    return;
-  const int32 Len = S.Len();
-  const TCHAR* Ptr = *S;
-  bool AllAscii = true;
-  for (int32 i = 0; i < Len; ++i) {
-    if (static_cast<uint16_t>(Ptr[i]) >= 0x80u) {
-      AllAscii = false;
-      break;
-    }
-  }
-  WriteLeb128(W, (static_cast<uint64_t>(Fnum) << 3) | 2u);
-  if (AllAscii) [[likely]] {
-    const size_t N = static_cast<size_t>(Len);
-    WriteLeb128(W, N);
-    W.ensure(N);
-    uint8_t* Dst = W.raw_cur();
-    for (int32 i = 0; i < Len; ++i) {
-      Dst[i] = static_cast<uint8_t>(Ptr[i]);
-    }
-    W.set_raw_cur(Dst + N);
-  } else {
-    auto Utf8 = omnibuf::unreal::ToUtf8(S);
-    if (!Utf8)
-      throw std::invalid_argument("pb_leb128: invalid UTF-16");
-    WriteLeb128(W, Utf8.value().size());
-    W.write_bytes(Utf8.value().data(), Utf8.value().size());
-  }
-}
-
-inline size_t LocationBodySize(const FLocation& Loc) {
-  size_t Sz = 0;
-  if (!Loc.Region.IsEmpty()) {
-    const size_t N = FStringUtf8Len(Loc.Region);
-    Sz += 1 + Leb128Size(N) + N;
-  }
-  if (!Loc.Datacenter.IsEmpty()) {
-    const size_t N = FStringUtf8Len(Loc.Datacenter);
-    Sz += 1 + Leb128Size(N) + N;
-  }
-  if (!Loc.City.IsEmpty()) {
-    const size_t N = FStringUtf8Len(Loc.City);
-    Sz += 1 + Leb128Size(N) + N;
-  }
-  if (Loc.Rack != 0)
-    Sz += 1 + Leb128Size(Loc.Rack);
-  if (omnibuf::float32_to_bits(Loc.Latitude) != 0)
-    Sz += 1 + 4;
-  if (omnibuf::float32_to_bits(Loc.Longitude) != 0)
-    Sz += 1 + 4;
-  return Sz;
-}
-
-inline size_t NeighborBodySize(const FNeighbor& Nb) {
-  size_t Sz = 0;
-  if (Nb.PeerAsn != 0)
-    Sz += 1 + Leb128Size(Nb.PeerAsn);
-  if (!Nb.Router.IsEmpty()) {
-    const size_t N = FStringUtf8Len(Nb.Router);
-    Sz += 1 + Leb128Size(N) + N;
-  }
-  if (Nb.LatencyUs != 0)
-    Sz += 1 + Leb128Size(Nb.LatencyUs);
-  if (Nb.bEstablished)
-    Sz += 2;
-  return Sz;
-}
-
-std::vector<uint8_t> EncodePeerUpdate(const FPeerUpdate& Msg) {
-  std::vector<uint8_t> Out;
-  omnibuf::FastWriter W(Out, 512);
-  if (Msg.Asn != 0) {
-    WriteLeb128(W, (1ULL << 3) | 0u);
-    WriteLeb128(W, Msg.Asn);
-  }
-  WriteFStringField(W, 2, Msg.RouterId);
-  if (Msg.bActive) {
-    W.write_byte((3u << 3) | 0u);
-    W.write_byte(1u);
-  }
-  if (Msg.UptimeSec != 0) {
-    WriteLeb128(W, (4ULL << 3) | 0u);
-    WriteLeb128(W, Msg.UptimeSec);
-  }
-  if (Msg.RssiDbm != 0) {
-    WriteLeb128(W, (5ULL << 3) | 0u);
-    WriteLeb128(W, Zigzag32(Msg.RssiDbm));
-  }
-  if (omnibuf::float64_to_bits(Msg.CpuLoad) != 0) {
-    W.write_byte((6u << 3) | 1u);
-    W.write_u64_raw(omnibuf::float64_to_bits(Msg.CpuLoad));
-  }
-  for (const auto& Tag : Msg.Tags) {
-    WriteFStringField(W, 7, Tag);
-  }
-  if (!Msg.Prefixes.IsEmpty()) {
-    size_t PackedLen = 0;
-    for (uint32 P : Msg.Prefixes) PackedLen += Leb128Size(P);
-    WriteLeb128(W, (8ULL << 3) | 2u);
-    WriteLeb128(W, PackedLen);
-    for (uint32 P : Msg.Prefixes) WriteLeb128(W, P);
-  }
-  if (Msg.Location.IsSet()) {
-    const auto& Loc = Msg.Location.GetValue();
-    const size_t LocSz = LocationBodySize(Loc);
-    WriteLeb128(W, (9ULL << 3) | 2u);
-    WriteLeb128(W, LocSz);
-    WriteFStringField(W, 1, Loc.Region);
-    WriteFStringField(W, 2, Loc.Datacenter);
-    WriteFStringField(W, 3, Loc.City);
-    if (Loc.Rack != 0) {
-      WriteLeb128(W, (4ULL << 3) | 0u);
-      WriteLeb128(W, Loc.Rack);
-    }
-    if (omnibuf::float32_to_bits(Loc.Latitude) != 0) {
-      W.write_byte((5u << 3) | 5u);
-      W.write_u32_raw(omnibuf::float32_to_bits(Loc.Latitude));
-    }
-    if (omnibuf::float32_to_bits(Loc.Longitude) != 0) {
-      W.write_byte((6u << 3) | 5u);
-      W.write_u32_raw(omnibuf::float32_to_bits(Loc.Longitude));
-    }
-  }
-  for (const auto& Nb : Msg.Neighbors) {
-    const size_t NbSz = NeighborBodySize(Nb);
-    WriteLeb128(W, (10ULL << 3) | 2u);
-    WriteLeb128(W, NbSz);
-    if (Nb.PeerAsn != 0) {
-      WriteLeb128(W, (1ULL << 3) | 0u);
-      WriteLeb128(W, Nb.PeerAsn);
-    }
-    WriteFStringField(W, 2, Nb.Router);
-    if (Nb.LatencyUs != 0) {
-      WriteLeb128(W, (3ULL << 3) | 0u);
-      WriteLeb128(W, Nb.LatencyUs);
-    }
-    if (Nb.bEstablished) {
-      W.write_byte((4u << 3) | 0u);
-      W.write_byte(1u);
-    }
-  }
-  if (Msg.Sequence != 0) {
-    WriteLeb128(W, (11ULL << 3) | 0u);
-    WriteLeb128(W, Msg.Sequence);
-  }
-  W.finish();
-  return Out;
-}
-
-inline bool ReadLeb128(std::span<const uint8_t> B, size_t& Pos, uint64_t& Out) noexcept {
-  if (Pos < B.size() && (B[Pos] & 0x80u) == 0) [[likely]] {
-    Out = B[Pos++];
-    return true;
-  }
-  uint64_t Result = 0;
-  uint32_t Shift = 0;
-  while (Pos < B.size()) {
-    if (Shift >= 64)
-      return false;
-    const uint8_t Byte = B[Pos++];
-    Result |= static_cast<uint64_t>(Byte & 0x7Fu) << Shift;
-    if ((Byte & 0x80u) == 0) {
-      Out = Result;
-      return true;
-    }
-    Shift += 7;
-  }
-  return false;
-}
-
-inline bool SkipPbWire(std::span<const uint8_t> B, size_t& Pos, uint32_t Wt) noexcept {
-  uint64_t Tmp = 0;
-  switch (Wt) {
-    case 0:
-      return ReadLeb128(B, Pos, Tmp);
-    case 1:
-      if (B.size() - Pos < 8)
-        return false;
-      Pos += 8;
-      return true;
-    case 2:
-      if (!ReadLeb128(B, Pos, Tmp) || Tmp > B.size() - Pos)
-        return false;
-      Pos += static_cast<size_t>(Tmp);
-      return true;
-    case 5:
-      if (B.size() - Pos < 4)
-        return false;
-      Pos += 4;
-      return true;
-    default:
-      return false;
-  }
-}
-
-inline bool DecodePbFString(std::span<const uint8_t> B, size_t& Pos, FString& Out) {
-  uint64_t Len = 0;
-  if (!ReadLeb128(B, Pos, Len) || Len > B.size() - Pos)
-    return false;
-  const size_t N = static_cast<size_t>(Len);
-  if (!omnibuf::is_valid_utf8(B.subspan(Pos, N)))
-    return false;
-  const std::string_view Sv(reinterpret_cast<const char*>(B.data() + Pos), N);
-  if (!omnibuf::unreal::AssignFStringFromValidUtf8(Sv, Out))
-    return false;
-  Pos += N;
-  return true;
-}
-
-bool DecodeLocation(std::span<const uint8_t> B, FLocation& Loc) {
-  size_t Pos = 0;
-  while (Pos < B.size()) {
-    uint64_t Tag = 0;
-    if (!ReadLeb128(B, Pos, Tag))
-      return false;
-    const uint32_t Fnum = static_cast<uint32_t>(Tag >> 3);
-    const uint32_t Wt = static_cast<uint32_t>(Tag & 7u);
-    if (Fnum == 1 && Wt == 2) {
-      if (!DecodePbFString(B, Pos, Loc.Region))
-        return false;
-    } else if (Fnum == 2 && Wt == 2) {
-      if (!DecodePbFString(B, Pos, Loc.Datacenter))
-        return false;
-    } else if (Fnum == 3 && Wt == 2) {
-      if (!DecodePbFString(B, Pos, Loc.City))
-        return false;
-    } else if (Fnum == 4 && Wt == 0) {
-      uint64_t V = 0;
-      if (!ReadLeb128(B, Pos, V))
-        return false;
-      Loc.Rack = static_cast<uint32>(V);
-    } else if ((Fnum == 5 || Fnum == 6) && Wt == 5) {
-      if (B.size() - Pos < 4)
-        return false;
-      const float Fv = omnibuf::bits_to_float32(omnibuf::read_u32_le(B.data() + Pos));
-      if (Fnum == 5)
-        Loc.Latitude = Fv;
-      else
-        Loc.Longitude = Fv;
-      Pos += 4;
-    } else if (!SkipPbWire(B, Pos, Wt)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool DecodeNeighbor(std::span<const uint8_t> B, FNeighbor& Nb) {
-  size_t Pos = 0;
-  while (Pos < B.size()) {
-    uint64_t Tag = 0;
-    if (!ReadLeb128(B, Pos, Tag))
-      return false;
-    const uint32_t Fnum = static_cast<uint32_t>(Tag >> 3);
-    const uint32_t Wt = static_cast<uint32_t>(Tag & 7u);
-    if (Fnum == 1 && Wt == 0) {
-      uint64_t V = 0;
-      if (!ReadLeb128(B, Pos, V))
-        return false;
-      Nb.PeerAsn = static_cast<uint32>(V);
-    } else if (Fnum == 2 && Wt == 2) {
-      if (!DecodePbFString(B, Pos, Nb.Router))
-        return false;
-    } else if (Fnum == 3 && Wt == 0) {
-      uint64_t V = 0;
-      if (!ReadLeb128(B, Pos, V))
-        return false;
-      Nb.LatencyUs = static_cast<uint32>(V);
-    } else if (Fnum == 4 && Wt == 0) {
-      uint64_t V = 0;
-      if (!ReadLeb128(B, Pos, V))
-        return false;
-      Nb.bEstablished = (V != 0);
-    } else if (!SkipPbWire(B, Pos, Wt)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool DecodePeerUpdate(std::span<const uint8_t> B, FPeerUpdate& Out) {
-  size_t Pos = 0;
-  while (Pos < B.size()) {
-    uint64_t Tag = 0;
-    if (!ReadLeb128(B, Pos, Tag))
-      return false;
-    const uint32_t Fnum = static_cast<uint32_t>(Tag >> 3);
-    const uint32_t Wt = static_cast<uint32_t>(Tag & 7u);
-    switch (Fnum) {
-      case 1: {
-        uint64_t V = 0;
-        if (Wt != 0 || !ReadLeb128(B, Pos, V))
-          return false;
-        Out.Asn = static_cast<uint32>(V);
-        break;
-      }
-      case 2:
-        if (Wt != 2 || !DecodePbFString(B, Pos, Out.RouterId))
-          return false;
-        break;
-      case 3: {
-        uint64_t V = 0;
-        if (Wt != 0 || !ReadLeb128(B, Pos, V))
-          return false;
-        Out.bActive = (V != 0);
-        break;
-      }
-      case 4: {
-        uint64_t V = 0;
-        if (Wt != 0 || !ReadLeb128(B, Pos, V))
-          return false;
-        Out.UptimeSec = V;
-        break;
-      }
-      case 5: {
-        uint64_t V = 0;
-        if (Wt != 0 || !ReadLeb128(B, Pos, V))
-          return false;
-        Out.RssiDbm = Unzigzag32(static_cast<uint32_t>(V));
-        break;
-      }
-      case 6:
-        if (Wt != 1 || B.size() - Pos < 8)
-          return false;
-        Out.CpuLoad = omnibuf::bits_to_float64(omnibuf::read_u64_le(B.data() + Pos));
-        Pos += 8;
-        break;
-      case 7: {
-        FString TagStr;
-        if (Wt != 2 || !DecodePbFString(B, Pos, TagStr))
-          return false;
-        Out.Tags.Add(std::move(TagStr));
-        break;
-      }
-      case 8: {
-        if (Wt == 2) {
-          uint64_t Len = 0;
-          if (!ReadLeb128(B, Pos, Len) || Len > B.size() - Pos)
-            return false;
-          const size_t End = Pos + static_cast<size_t>(Len);
-          while (Pos < End) {
-            uint64_t Pv = 0;
-            if (!ReadLeb128(B.subspan(0, End), Pos, Pv))
-              return false;
-            Out.Prefixes.Add(static_cast<uint32>(Pv));
-          }
-        } else if (Wt == 0) {
-          uint64_t Pv = 0;
-          if (!ReadLeb128(B, Pos, Pv))
-            return false;
-          Out.Prefixes.Add(static_cast<uint32>(Pv));
-        } else {
-          return false;
-        }
-        break;
-      }
-      case 9: {
-        uint64_t Len = 0;
-        if (Wt != 2 || !ReadLeb128(B, Pos, Len) || Len > B.size() - Pos)
-          return false;
-        if (!Out.Location.IsSet())
-          Out.Location.Emplace();
-        if (!DecodeLocation(B.subspan(Pos, static_cast<size_t>(Len)), Out.Location.GetValue())) {
-          return false;
-        }
-        Pos += static_cast<size_t>(Len);
-        break;
-      }
-      case 10: {
-        uint64_t Len = 0;
-        if (Wt != 2 || !ReadLeb128(B, Pos, Len) || Len > B.size() - Pos)
-          return false;
-        FNeighbor Nb;
-        if (!DecodeNeighbor(B.subspan(Pos, static_cast<size_t>(Len)), Nb))
-          return false;
-        Out.Neighbors.Add(std::move(Nb));
-        Pos += static_cast<size_t>(Len);
-        break;
-      }
-      case 11: {
-        uint64_t V = 0;
-        if (Wt != 0 || !ReadLeb128(B, Pos, V))
-          return false;
-        Out.Sequence = V;
-        break;
-      }
-      default:
-        if (!SkipPbWire(B, Pos, Wt))
-          return false;
-        break;
-    }
-  }
-  return true;
-}
-
-}  // namespace pb_leb128
 
 // ============================================================================
 // Fast RFC 8259 JSON Baseline over UE FPeerUpdate
@@ -1487,16 +1051,27 @@ int main(int argc, char** argv) {
     return EXIT_FAILURE;
   }
   const std::vector<uint8_t> OmniBytes = OmniRes.value();
-  const std::vector<uint8_t> ProtobufBytes = pb_leb128::EncodePeerUpdate(Sample);
   const std::vector<uint8_t> JsonBytes = json_codec::EncodePeerUpdate(Sample);
 
-  // Verify round-trip parity across all three codecs before timing.
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+  const auto LibPbSample = omnibuf_bench_pb::make_sample_handle();
+  const std::string LibPbStr = omnibuf_bench_pb::encode_handle(*LibPbSample);
+  const std::vector<uint8_t> LibPbBytes(LibPbStr.begin(), LibPbStr.end());
   {
-    FPeerUpdate D1, D2, D3;
+    uint64_t PbChecksum = 0;
+    if (!omnibuf_bench_pb::decode_and_checksum(LibPbBytes, PbChecksum) ||
+        PbChecksum != ExpectedChecksum) {
+      std::fprintf(stderr, "bench_unreal: libprotobuf sample checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+#endif
+
+  // Verify round-trip parity across codecs before timing.
+  {
+    FPeerUpdate D1, D3;
     if (!omnibuf::unreal::Unmarshal(OmniBytes, D1).ok() ||
         ComputePeerChecksum(D1) != ExpectedChecksum ||
-        !pb_leb128::DecodePeerUpdate(ProtobufBytes, D2) ||
-        ComputePeerChecksum(D2) != ExpectedChecksum ||
         !json_codec::DecodePeerUpdate(JsonBytes, D3) ||
         ComputePeerChecksum(D3) != ExpectedChecksum) {
       std::fprintf(stderr, "bench_unreal: round-trip checksum verification failed\n");
@@ -1504,17 +1079,33 @@ int main(int argc, char** argv) {
     }
   }
 
-  // Verify Opaque mutate_sequence parity.
+  // Verify Opaque and libprotobuf mutate_sequence parity.
   {
     FPeerUpdate Want = Sample;
     Want.Sequence += 1ULL;
+    const uint64_t WantMutChecksum = ComputePeerChecksum(Want);
     const auto Spliced = OpaqueMutateSequence(OmniBytes);
     FPeerUpdate Got;
     if (!omnibuf::unreal::Unmarshal(Spliced, Got).ok() ||
-        ComputePeerChecksum(Got) != ComputePeerChecksum(Want)) {
+        ComputePeerChecksum(Got) != WantMutChecksum) {
       std::fprintf(stderr, "bench_unreal: Opaque mutate_sequence verification failed\n");
       return EXIT_FAILURE;
     }
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+    std::string PbMutStr;
+    uint64_t PbMutChecksum = 0;
+    if (!omnibuf_bench_pb::mutate_sequence(LibPbBytes, PbMutStr)) {
+      std::fprintf(stderr, "bench_unreal: libprotobuf mutate_sequence failed\n");
+      return EXIT_FAILURE;
+    }
+    const std::span<const uint8_t> PbMutSpan(reinterpret_cast<const uint8_t*>(PbMutStr.data()),
+                                             PbMutStr.size());
+    if (!omnibuf_bench_pb::decode_and_checksum(PbMutSpan, PbMutChecksum) ||
+        PbMutChecksum != WantMutChecksum) {
+      std::fprintf(stderr, "bench_unreal: libprotobuf mutate_sequence checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
+#endif
   }
 
   // Stress workload 5: Large Embedded Message Encode (>16 KiB length shifts).
@@ -1527,20 +1118,31 @@ int main(int argc, char** argv) {
   if (!ShiftedOmniRes)
     return EXIT_FAILURE;
   const std::vector<uint8_t> ShiftedOmni = ShiftedOmniRes.value();
-  const std::vector<uint8_t> ShiftedPb = pb_leb128::EncodePeerUpdate(ShiftedSample);
   const std::vector<uint8_t> ShiftedJson = json_codec::EncodePeerUpdate(ShiftedSample);
   {
-    FPeerUpdate S1, S2, S3;
+    FPeerUpdate S1, S3;
     if (!omnibuf::unreal::Unmarshal(ShiftedOmni, S1).ok() ||
         ComputePeerChecksum(S1) != ExpectedShiftedChecksum ||
-        !pb_leb128::DecodePeerUpdate(ShiftedPb, S2) ||
-        ComputePeerChecksum(S2) != ExpectedShiftedChecksum ||
         !json_codec::DecodePeerUpdate(ShiftedJson, S3) ||
         ComputePeerChecksum(S3) != ExpectedShiftedChecksum) {
       std::fprintf(stderr, "bench_unreal: shifted round-trip checksum verification failed\n");
       return EXIT_FAILURE;
     }
   }
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+  const auto LibPbShifted = omnibuf_bench_pb::make_shifted_handle();
+  const std::string LibPbShiftedStr = omnibuf_bench_pb::encode_handle(*LibPbShifted);
+  {
+    const std::span<const uint8_t> PbShiftedSpan(
+        reinterpret_cast<const uint8_t*>(LibPbShiftedStr.data()), LibPbShiftedStr.size());
+    uint64_t PbShiftedChecksum = 0;
+    if (!omnibuf_bench_pb::decode_and_checksum(PbShiftedSpan, PbShiftedChecksum) ||
+        PbShiftedChecksum != ExpectedShiftedChecksum) {
+      std::fprintf(stderr, "bench_unreal: libprotobuf shifted checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+#endif
 
   // Stress workload 6: Embedded Message Growth (32 trailing neighbors, location grows to >16 KiB).
   const FPeerUpdate Routing32 = CreatePeerUpdate32Neighbors();
@@ -1550,7 +1152,6 @@ int main(int argc, char** argv) {
   if (!Routing32OmniRes)
     return EXIT_FAILURE;
   const std::vector<uint8_t> Routing32Omni = Routing32OmniRes.value();
-  const std::vector<uint8_t> Routing32Pb = pb_leb128::EncodePeerUpdate(Routing32);
   const std::vector<uint8_t> Routing32Json = json_codec::EncodePeerUpdate(Routing32);
 
   FPeerUpdate ExpectedGrown32 = Routing32;
@@ -1558,13 +1159,6 @@ int main(int argc, char** argv) {
   const uint64_t ExpectedGrownChecksum = ComputePeerChecksum(ExpectedGrown32);
 
   const auto GrownOmniSample = OpaqueMutateEmbeddedGrow(Routing32Omni, GrownDcUtf8);
-  const auto GrownPbSample = [&] {
-    FPeerUpdate Gp;
-    if (!pb_leb128::DecodePeerUpdate(Routing32Pb, Gp) || !Gp.Location.IsSet())
-      std::abort();
-    Gp.Location.GetValue().Datacenter = GrownDcFStr;
-    return pb_leb128::EncodePeerUpdate(Gp);
-  }();
   const auto GrownJsonSample = [&] {
     FPeerUpdate Gj;
     if (!json_codec::DecodePeerUpdate(Routing32Json, Gj) || !Gj.Location.IsSet())
@@ -1573,17 +1167,36 @@ int main(int argc, char** argv) {
     return json_codec::EncodePeerUpdate(Gj);
   }();
   {
-    FPeerUpdate G1, G2, G3;
+    FPeerUpdate G1, G3;
     if (!omnibuf::unreal::Unmarshal(GrownOmniSample, G1).ok() ||
         ComputePeerChecksum(G1) != ExpectedGrownChecksum ||
-        !pb_leb128::DecodePeerUpdate(GrownPbSample, G2) ||
-        ComputePeerChecksum(G2) != ExpectedGrownChecksum ||
         !json_codec::DecodePeerUpdate(GrownJsonSample, G3) ||
         ComputePeerChecksum(G3) != ExpectedGrownChecksum) {
       std::fprintf(stderr, "bench_unreal: mutate_embedded_grow verification failed\n");
       return EXIT_FAILURE;
     }
   }
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+  const auto LibPbRouting32 = omnibuf_bench_pb::make_routing_32_handle();
+  const std::string LibPbRouting32Str = omnibuf_bench_pb::encode_handle(*LibPbRouting32);
+  const std::vector<uint8_t> LibPbRouting32Bytes(LibPbRouting32Str.begin(),
+                                                 LibPbRouting32Str.end());
+  std::string GrownLibPbSample;
+  if (!omnibuf_bench_pb::mutate_embedded_grow(LibPbRouting32Bytes, GrownDcUtf8, GrownLibPbSample)) {
+    std::fprintf(stderr, "bench_unreal: libprotobuf mutate_embedded_grow failed\n");
+    return EXIT_FAILURE;
+  }
+  {
+    const std::span<const uint8_t> GrownPbSpan(
+        reinterpret_cast<const uint8_t*>(GrownLibPbSample.data()), GrownLibPbSample.size());
+    uint64_t GrownPbChecksum = 0;
+    if (!omnibuf_bench_pb::decode_and_checksum(GrownPbSpan, GrownPbChecksum) ||
+        GrownPbChecksum != ExpectedGrownChecksum) {
+      std::fprintf(stderr, "bench_unreal: libprotobuf mutate_embedded_grow checksum mismatch\n");
+      return EXIT_FAILURE;
+    }
+  }
+#endif
 
   const std::string Runtime = DetectRuntime();
   const std::string Platform = DetectPlatform();
@@ -1592,8 +1205,14 @@ int main(int argc, char** argv) {
   std::printf("============================================================================\n");
   std::printf("OmniBuf-Unreal Benchmark Suite (%s / %s-%s / %s)\n", Runtime.c_str(),
               Platform.c_str(), Arch.c_str(), Cpu.c_str());
-  std::printf("Workload: SamplePeerUpdate (OmniBuf = %zuB, Protobuf = %zuB, JSON = %zuB)\n",
-              OmniBytes.size(), ProtobufBytes.size(), JsonBytes.size());
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+  const std::string LibPbVer = omnibuf_bench_pb::libprotobuf_version();
+  std::printf("Workload: SamplePeerUpdate (OmniBuf = %zuB, libprotobuf %s = %zuB, JSON = %zuB)\n",
+              OmniBytes.size(), LibPbVer.c_str(), LibPbBytes.size(), JsonBytes.size());
+#else
+  std::printf("Workload: SamplePeerUpdate (OmniBuf = %zuB, JSON = %zuB; libprotobuf unavailable)\n",
+              OmniBytes.size(), JsonBytes.size());
+#endif
   std::printf("============================================================================\n");
 
   std::vector<BenchCategory> Categories;
@@ -1614,14 +1233,17 @@ int main(int argc, char** argv) {
                     SinkBytes(Out.value());
                   },
                   true, true, OmniBytes.size()),
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
               RunBench(
-                  Cfg, "Protobuf (LEB128 Wire)",
+                  Cfg, "Protobuf (libprotobuf)",
                   [&] {
-                    DoNotOptimize(Sample);
-                    auto Out = pb_leb128::EncodePeerUpdate(Sample);
-                    SinkBytes(Out);
+                    const auto* Ptr = LibPbSample.get();
+                    DoNotOptimize(Ptr);
+                    auto Out = omnibuf_bench_pb::encode_handle(*Ptr);
+                    SinkString(Out);
                   },
-                  false, false, ProtobufBytes.size()),
+                  false, false, LibPbBytes.size()),
+#endif
               RunBench(
                   Cfg, "JSON",
                   [&] {
@@ -1653,16 +1275,17 @@ int main(int argc, char** argv) {
                     DoNotOptimize(D);
                   },
                   true, true),
-              RunBench(Cfg, "Protobuf (LEB128 Wire)",
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+              RunBench(Cfg, "Protobuf (libprotobuf)",
                        [&] {
-                         std::span<const uint8_t> Sp(ProtobufBytes);
+                         std::span<const uint8_t> Sp(LibPbBytes);
                          DoNotOptimize(Sp);
-                         FPeerUpdate Msg;
-                         if (!pb_leb128::DecodePeerUpdate(Sp, Msg))
+                         uint64_t D = 0;
+                         if (!omnibuf_bench_pb::decode_and_digest(Sp, D))
                            std::abort();
-                         const uint64_t D = DigestPeerLight(Msg);
                          DoNotOptimize(D);
                        }),
+#endif
               RunBench(Cfg, "JSON",
                        [&] {
                          std::span<const uint8_t> Sp(JsonBytes);
@@ -1712,18 +1335,18 @@ int main(int argc, char** argv) {
                     DoNotOptimize(Len);
                   },
                   true, false),
-              RunBench(Cfg, "Protobuf (LEB128 Wire)",
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+              RunBench(Cfg, "Protobuf (libprotobuf)",
                        [&] {
-                         std::span<const uint8_t> Sp(ProtobufBytes);
+                         std::span<const uint8_t> Sp(LibPbBytes);
                          DoNotOptimize(Sp);
-                         FPeerUpdate Msg;
-                         if (!pb_leb128::DecodePeerUpdate(Sp, Msg) || !Msg.Location.IsSet() ||
-                             Msg.Location.GetValue().City != FString(TEXT("Frankfurt"))) {
+                         std::string City;
+                         if (!omnibuf_bench_pb::lookup_city(Sp, City) || City != "Frankfurt") {
                            std::abort();
                          }
-                         const int32 Len = Msg.Location.GetValue().City.Len();
-                         DoNotOptimize(Len);
+                         SinkString(City);
                        }),
+#endif
               RunBench(Cfg, "JSON",
                        [&] {
                          std::span<const uint8_t> Sp(JsonBytes);
@@ -1773,19 +1396,17 @@ int main(int argc, char** argv) {
                     SinkBytes(Out.value());
                   },
                   true, false),
-              RunBench(Cfg, "Protobuf (LEB128 Wire)",
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
+              RunBench(Cfg, "Protobuf (libprotobuf)",
                        [&] {
-                         std::span<const uint8_t> Sp(ProtobufBytes);
+                         std::span<const uint8_t> Sp(LibPbBytes);
                          DoNotOptimize(Sp);
-                         FPeerUpdate Msg;
-                         if (!pb_leb128::DecodePeerUpdate(Sp, Msg) || !Msg.Location.IsSet() ||
-                             Msg.Location.GetValue().City != FString(TEXT("Frankfurt"))) {
+                         std::string Out;
+                         if (!omnibuf_bench_pb::mutate_sequence(Sp, Out))
                            std::abort();
-                         }
-                         Msg.Sequence += 1ULL;
-                         auto Out = pb_leb128::EncodePeerUpdate(Msg);
-                         SinkBytes(Out);
+                         SinkString(Out);
                        }),
+#endif
               RunBench(Cfg, "JSON",
                        [&] {
                          std::span<const uint8_t> Sp(JsonBytes);
@@ -1820,14 +1441,17 @@ int main(int argc, char** argv) {
                     SinkBytes(Out.value());
                   },
                   true, true, ShiftedOmni.size()),
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
               RunBench(
-                  Cfg, "Protobuf (LEB128 Wire)",
+                  Cfg, "Protobuf (libprotobuf)",
                   [&] {
-                    DoNotOptimize(ShiftedSample);
-                    auto Out = pb_leb128::EncodePeerUpdate(ShiftedSample);
-                    SinkBytes(Out);
+                    const auto* Ptr = LibPbShifted.get();
+                    DoNotOptimize(Ptr);
+                    auto Out = omnibuf_bench_pb::encode_handle(*Ptr);
+                    SinkString(Out);
                   },
-                  false, false, ShiftedPb.size()),
+                  false, false, LibPbShiftedStr.size()),
+#endif
               RunBench(
                   Cfg, "JSON",
                   [&] {
@@ -1872,20 +1496,19 @@ int main(int argc, char** argv) {
                     SinkBytes(Out.value());
                   },
                   true, false, GrownOmniSample.size()),
+#ifdef OMNIBUF_HAS_LIBPROTOBUF
               RunBench(
-                  Cfg, "Protobuf (LEB128 Wire)",
+                  Cfg, "Protobuf (libprotobuf)",
                   [&] {
-                    std::span<const uint8_t> Sp(Routing32Pb);
+                    std::span<const uint8_t> Sp(LibPbRouting32Bytes);
                     DoNotOptimize(Sp);
-                    FPeerUpdate Msg;
-                    if (!pb_leb128::DecodePeerUpdate(Sp, Msg) || !Msg.Location.IsSet()) {
+                    std::string Out;
+                    if (!omnibuf_bench_pb::mutate_embedded_grow(Sp, GrownDcUtf8, Out))
                       std::abort();
-                    }
-                    Msg.Location.GetValue().Datacenter = GrownDcFStr;
-                    auto Out = pb_leb128::EncodePeerUpdate(Msg);
-                    SinkBytes(Out);
+                    SinkString(Out);
                   },
-                  false, false, GrownPbSample.size()),
+                  false, false, GrownLibPbSample.size()),
+#endif
               RunBench(
                   Cfg, "JSON",
                   [&] {

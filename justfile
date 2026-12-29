@@ -68,7 +68,8 @@ fmt:
         tests/*.cpp \
         tests/ue_shims/*.h \
         tests/ue_shims/*/*.h \
-        benchmarks/*.cpp
+        benchmarks/*.cpp \
+        benchmarks/*.hpp
 
 # Verify formatting matches .clang-format without modifying files
 fmt-check:
@@ -85,7 +86,8 @@ fmt-check:
         tests/*.cpp \
         tests/ue_shims/*.h \
         tests/ue_shims/*/*.h \
-        benchmarks/*.cpp
+        benchmarks/*.cpp \
+        benchmarks/*.hpp
 
 # Check formatting and strict C++20 compiler warnings (-Wall -Wextra -Werror)
 lint: fmt-check
