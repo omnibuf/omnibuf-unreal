@@ -864,27 +864,59 @@ template <typename T>
 #endif
 }
 
-[[nodiscard]] inline bool narrow_utf16_ascii_swar(const uint8_t* SrcBytes, uint8_t* Dst,
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool narrow_utf16_ascii_small_lt8(
+    const uint8_t* OMNIBUF_RESTRICT SrcBytes, uint8_t* OMNIBUF_RESTRICT Dst,
+    size_t Count) noexcept {
+  if (Count >= 4) {
+    const uint64_t W0 = read_u64_le(SrcBytes);
+    const uint64_t W1 = read_u64_le(SrcBytes + (Count - 4) * 2);
+    if (((W0 | W1) & 0xFF80FF80FF80FF80ULL) != 0) [[unlikely]] {
+      return false;
+    }
+    const uint64_t P0 = (W0 | (W0 >> 8)) & 0x0000FFFF0000FFFFULL;
+    const uint64_t P1 = (W1 | (W1 >> 8)) & 0x0000FFFF0000FFFFULL;
+    write_u32_le(Dst, static_cast<uint32_t>(P0 | (P0 >> 16)));
+    write_u32_le(Dst + Count - 4, static_cast<uint32_t>(P1 | (P1 >> 16)));
+    return true;
+  }
+  if (Count == 0) {
+    return true;
+  }
+  const uint16_t C0 = read_u16_le(SrcBytes);
+  const uint16_t C1 = read_u16_le(SrcBytes + (Count >> 1) * 2);
+  const uint16_t C2 = read_u16_le(SrcBytes + (Count - 1) * 2);
+  if ((C0 | C1 | C2) >= 0x80u) [[unlikely]] {
+    return false;
+  }
+  Dst[0] = static_cast<uint8_t>(C0);
+  Dst[Count >> 1] = static_cast<uint8_t>(C1);
+  Dst[Count - 1] = static_cast<uint8_t>(C2);
+  return true;
+}
+
+[[nodiscard]] inline bool narrow_utf16_ascii_swar(const uint8_t* OMNIBUF_RESTRICT SrcBytes,
+                                                  uint8_t* OMNIBUF_RESTRICT Dst,
                                                   size_t Count) noexcept {
+  if (Count < 8) {
+    return narrow_utf16_ascii_small_lt8(SrcBytes, Dst, Count);
+  }
   size_t i = 0;
   while (i + 4 <= Count) {
     const uint64_t W = read_u64_le(SrcBytes + i * 2);
     if ((W & 0xFF80FF80FF80FF80ULL) != 0) [[unlikely]] {
       return false;
     }
-    Dst[i + 0] = static_cast<uint8_t>(W);
-    Dst[i + 1] = static_cast<uint8_t>(W >> 16);
-    Dst[i + 2] = static_cast<uint8_t>(W >> 32);
-    Dst[i + 3] = static_cast<uint8_t>(W >> 48);
+    const uint64_t P = (W | (W >> 8)) & 0x0000FFFF0000FFFFULL;
+    write_u32_le(Dst + i, static_cast<uint32_t>(P | (P >> 16)));
     i += 4;
   }
-  while (i < Count) {
-    const uint16_t Cu = read_u16_le(SrcBytes + i * 2);
-    if (Cu >= 0x80u) [[unlikely]] {
+  if (i < Count) {
+    const uint64_t W = read_u64_le(SrcBytes + (Count - 4) * 2);
+    if ((W & 0xFF80FF80FF80FF80ULL) != 0) [[unlikely]] {
       return false;
     }
-    Dst[i] = static_cast<uint8_t>(Cu);
-    ++i;
+    const uint64_t P = (W | (W >> 8)) & 0x0000FFFF0000FFFFULL;
+    write_u32_le(Dst + Count - 4, static_cast<uint32_t>(P | (P >> 16)));
   }
   return true;
 }
@@ -919,8 +951,18 @@ template <typename T>
 
 #if (defined(__aarch64__) || defined(_M_ARM64)) && defined(__ARM_NEON)
 
-[[nodiscard]] inline bool narrow_utf16_ascii_simd(const uint8_t* SrcBytes, uint8_t* Dst,
-                                                  size_t Count) noexcept {
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8x16_t neon_narrow_16_u16_to_u8(
+    uint16x8_t V0, uint16x8_t V1) noexcept {
+  if constexpr (std::endian::native == std::endian::little) {
+    return vuzp1q_u8(vreinterpretq_u8_u16(V0), vreinterpretq_u8_u16(V1));
+  } else {
+    return vcombine_u8(vmovn_u16(V0), vmovn_u16(V1));
+  }
+}
+
+[[nodiscard]] OMNIBUF_NOINLINE inline bool narrow_utf16_ascii_simd_long(
+    const uint8_t* OMNIBUF_RESTRICT SrcBytes, uint8_t* OMNIBUF_RESTRICT Dst,
+    size_t Count) noexcept {
   size_t i = 0;
   while (i + 64 <= Count) {
     const uint8_t* Q = SrcBytes + i * 2;
@@ -937,45 +979,88 @@ template <typename T>
     if (vmaxvq_u16(vorrq_u16(Ored0, Ored1)) >= 0x80u) [[unlikely]] {
       return false;
     }
-    vst1q_u8(Dst + i, vcombine_u8(vmovn_u16(V0), vmovn_u16(V1)));
-    vst1q_u8(Dst + i + 16, vcombine_u8(vmovn_u16(V2), vmovn_u16(V3)));
-    vst1q_u8(Dst + i + 32, vcombine_u8(vmovn_u16(V4), vmovn_u16(V5)));
-    vst1q_u8(Dst + i + 48, vcombine_u8(vmovn_u16(V6), vmovn_u16(V7)));
+    vst1q_u8(Dst + i, neon_narrow_16_u16_to_u8(V0, V1));
+    vst1q_u8(Dst + i + 16, neon_narrow_16_u16_to_u8(V2, V3));
+    vst1q_u8(Dst + i + 32, neon_narrow_16_u16_to_u8(V4, V5));
+    vst1q_u8(Dst + i + 48, neon_narrow_16_u16_to_u8(V6, V7));
     i += 64;
   }
-  while (i + 32 <= Count) {
-    const uint8_t* Q = SrcBytes + i * 2;
+  if (i < Count) {
+    const size_t TailIdx = Count - 64;
+    const uint8_t* Q = SrcBytes + TailIdx * 2;
     const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(Q));
     const uint16x8_t V1 = vreinterpretq_u16_u8(vld1q_u8(Q + 16));
     const uint16x8_t V2 = vreinterpretq_u16_u8(vld1q_u8(Q + 32));
     const uint16x8_t V3 = vreinterpretq_u16_u8(vld1q_u8(Q + 48));
-    const uint16x8_t Ored = vorrq_u16(vorrq_u16(V0, V1), vorrq_u16(V2, V3));
-    if (vmaxvq_u16(Ored) >= 0x80u) [[unlikely]] {
+    const uint16x8_t V4 = vreinterpretq_u16_u8(vld1q_u8(Q + 64));
+    const uint16x8_t V5 = vreinterpretq_u16_u8(vld1q_u8(Q + 80));
+    const uint16x8_t V6 = vreinterpretq_u16_u8(vld1q_u8(Q + 96));
+    const uint16x8_t V7 = vreinterpretq_u16_u8(vld1q_u8(Q + 112));
+    const uint16x8_t Ored0 = vorrq_u16(vorrq_u16(V0, V1), vorrq_u16(V2, V3));
+    const uint16x8_t Ored1 = vorrq_u16(vorrq_u16(V4, V5), vorrq_u16(V6, V7));
+    if (vmaxvq_u16(vorrq_u16(Ored0, Ored1)) >= 0x80u) [[unlikely]] {
       return false;
     }
-    vst1q_u8(Dst + i, vcombine_u8(vmovn_u16(V0), vmovn_u16(V1)));
-    vst1q_u8(Dst + i + 16, vcombine_u8(vmovn_u16(V2), vmovn_u16(V3)));
-    i += 32;
+    vst1q_u8(Dst + TailIdx, neon_narrow_16_u16_to_u8(V0, V1));
+    vst1q_u8(Dst + TailIdx + 16, neon_narrow_16_u16_to_u8(V2, V3));
+    vst1q_u8(Dst + TailIdx + 32, neon_narrow_16_u16_to_u8(V4, V5));
+    vst1q_u8(Dst + TailIdx + 48, neon_narrow_16_u16_to_u8(V6, V7));
   }
-  while (i + 16 <= Count) {
-    const uint8_t* Q = SrcBytes + i * 2;
-    const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(Q));
-    const uint16x8_t V1 = vreinterpretq_u16_u8(vld1q_u8(Q + 16));
-    if (vmaxvq_u16(vorrq_u16(V0, V1)) >= 0x80u) [[unlikely]] {
+  return true;
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool narrow_utf16_ascii_simd(
+    const uint8_t* OMNIBUF_RESTRICT SrcBytes, uint8_t* OMNIBUF_RESTRICT Dst,
+    size_t Count) noexcept {
+  if (Count <= 16) {
+    if (Count >= 8) {
+      const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes));
+      const uint16x8_t V1 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + (Count - 8) * 2));
+      if (vmaxvq_u16(vorrq_u16(V0, V1)) >= 0x80u) [[unlikely]] {
+        return false;
+      }
+      const uint8x16_t Packed = neon_narrow_16_u16_to_u8(V0, V1);
+      vst1_u8(Dst, vget_low_u8(Packed));
+      vst1_u8(Dst + Count - 8, vget_high_u8(Packed));
+      return true;
+    }
+    return narrow_utf16_ascii_small_lt8(SrcBytes, Dst, Count);
+  }
+  if (Count <= 32) {
+    const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes));
+    const uint16x8_t V1 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + 16));
+    const uint8_t* const Tail = SrcBytes + (Count - 16) * 2;
+    const uint16x8_t V2 = vreinterpretq_u16_u8(vld1q_u8(Tail));
+    const uint16x8_t V3 = vreinterpretq_u16_u8(vld1q_u8(Tail + 16));
+    if (vmaxvq_u16(vorrq_u16(vorrq_u16(V0, V1), vorrq_u16(V2, V3))) >= 0x80u) [[unlikely]] {
       return false;
     }
-    vst1q_u8(Dst + i, vcombine_u8(vmovn_u16(V0), vmovn_u16(V1)));
-    i += 16;
+    vst1q_u8(Dst, neon_narrow_16_u16_to_u8(V0, V1));
+    vst1q_u8(Dst + Count - 16, neon_narrow_16_u16_to_u8(V2, V3));
+    return true;
   }
-  if (i + 8 <= Count) {
-    const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + i * 2));
-    if (vmaxvq_u16(V0) >= 0x80u) [[unlikely]] {
+  if (Count <= 64) {
+    const uint16x8_t V0 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes));
+    const uint16x8_t V1 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + 16));
+    const uint16x8_t V2 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + 32));
+    const uint16x8_t V3 = vreinterpretq_u16_u8(vld1q_u8(SrcBytes + 48));
+    const uint8_t* const Tail = SrcBytes + (Count - 32) * 2;
+    const uint16x8_t V4 = vreinterpretq_u16_u8(vld1q_u8(Tail));
+    const uint16x8_t V5 = vreinterpretq_u16_u8(vld1q_u8(Tail + 16));
+    const uint16x8_t V6 = vreinterpretq_u16_u8(vld1q_u8(Tail + 32));
+    const uint16x8_t V7 = vreinterpretq_u16_u8(vld1q_u8(Tail + 48));
+    const uint16x8_t Ored0 = vorrq_u16(vorrq_u16(V0, V1), vorrq_u16(V2, V3));
+    const uint16x8_t Ored1 = vorrq_u16(vorrq_u16(V4, V5), vorrq_u16(V6, V7));
+    if (vmaxvq_u16(vorrq_u16(Ored0, Ored1)) >= 0x80u) [[unlikely]] {
       return false;
     }
-    vst1_u8(Dst + i, vmovn_u16(V0));
-    i += 8;
+    vst1q_u8(Dst, neon_narrow_16_u16_to_u8(V0, V1));
+    vst1q_u8(Dst + 16, neon_narrow_16_u16_to_u8(V2, V3));
+    vst1q_u8(Dst + Count - 32, neon_narrow_16_u16_to_u8(V4, V5));
+    vst1q_u8(Dst + Count - 16, neon_narrow_16_u16_to_u8(V6, V7));
+    return true;
   }
-  return narrow_utf16_ascii_swar(SrcBytes + i * 2, Dst + i, Count - i);
+  return narrow_utf16_ascii_simd_long(SrcBytes, Dst, Count);
 }
 
 [[nodiscard]] inline bool widen_ascii_utf16_simd(const uint8_t* Src, uint8_t* DstBytes,
@@ -1036,22 +1121,100 @@ template <typename T>
 
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 
-[[nodiscard]] inline bool narrow_utf16_ascii_simd(const uint8_t* SrcBytes, uint8_t* Dst,
-                                                  size_t Count) noexcept {
+[[nodiscard]] OMNIBUF_NOINLINE inline bool narrow_utf16_ascii_simd_long(
+    const uint8_t* OMNIBUF_RESTRICT SrcBytes, uint8_t* OMNIBUF_RESTRICT Dst,
+    size_t Count) noexcept {
   const __m128i HighMask = _mm_set1_epi16(static_cast<short>(0xFF80u));
+  const __m128i Zero = _mm_setzero_si128();
   size_t i = 0;
   while (i + 16 <= Count) {
     const __m128i V0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + i * 2));
     const __m128i V1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + i * 2 + 16));
     const __m128i Ored = _mm_or_si128(V0, V1);
-    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), _mm_setzero_si128())) !=
-        0xFFFF) [[unlikely]] {
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), Zero)) != 0xFFFF)
+        [[unlikely]] {
       return false;
     }
     _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + i), _mm_packus_epi16(V0, V1));
     i += 16;
   }
-  return narrow_utf16_ascii_swar(SrcBytes + i * 2, Dst + i, Count - i);
+  if (i < Count) {
+    const size_t TailIdx = Count - 16;
+    const __m128i V0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + TailIdx * 2));
+    const __m128i V1 =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + TailIdx * 2 + 16));
+    const __m128i Ored = _mm_or_si128(V0, V1);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), Zero)) != 0xFFFF)
+        [[unlikely]] {
+      return false;
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + TailIdx), _mm_packus_epi16(V0, V1));
+  }
+  return true;
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool narrow_utf16_ascii_simd(
+    const uint8_t* OMNIBUF_RESTRICT SrcBytes, uint8_t* OMNIBUF_RESTRICT Dst,
+    size_t Count) noexcept {
+  if (Count <= 16) {
+    if (Count >= 8) {
+      const __m128i HighMask = _mm_set1_epi16(static_cast<short>(0xFF80u));
+      const __m128i V0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes));
+      const __m128i V1 =
+          _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + (Count - 8) * 2));
+      const __m128i Ored = _mm_or_si128(V0, V1);
+      if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), _mm_setzero_si128())) !=
+          0xFFFF) [[unlikely]] {
+        return false;
+      }
+      const __m128i Packed = _mm_packus_epi16(V0, V1);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(Dst), Packed);
+      _mm_storel_epi64(reinterpret_cast<__m128i*>(Dst + Count - 8), _mm_srli_si128(Packed, 8));
+      return true;
+    }
+    return narrow_utf16_ascii_small_lt8(SrcBytes, Dst, Count);
+  }
+  if (Count <= 32) {
+    const __m128i HighMask = _mm_set1_epi16(static_cast<short>(0xFF80u));
+    const __m128i V0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes));
+    const __m128i V1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + 16));
+    const uint8_t* const Tail = SrcBytes + (Count - 16) * 2;
+    const __m128i V2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail));
+    const __m128i V3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail + 16));
+    const __m128i Ored = _mm_or_si128(_mm_or_si128(V0, V1), _mm_or_si128(V2, V3));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), _mm_setzero_si128())) !=
+        0xFFFF) [[unlikely]] {
+      return false;
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst), _mm_packus_epi16(V0, V1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + Count - 16), _mm_packus_epi16(V2, V3));
+    return true;
+  }
+  if (Count <= 64) {
+    const __m128i HighMask = _mm_set1_epi16(static_cast<short>(0xFF80u));
+    const __m128i V0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes));
+    const __m128i V1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + 16));
+    const __m128i V2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + 32));
+    const __m128i V3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(SrcBytes + 48));
+    const uint8_t* const Tail = SrcBytes + (Count - 32) * 2;
+    const __m128i V4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail));
+    const __m128i V5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail + 16));
+    const __m128i V6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail + 32));
+    const __m128i V7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(Tail + 48));
+    const __m128i Ored0 = _mm_or_si128(_mm_or_si128(V0, V1), _mm_or_si128(V2, V3));
+    const __m128i Ored1 = _mm_or_si128(_mm_or_si128(V4, V5), _mm_or_si128(V6, V7));
+    const __m128i Ored = _mm_or_si128(Ored0, Ored1);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(Ored, HighMask), _mm_setzero_si128())) !=
+        0xFFFF) [[unlikely]] {
+      return false;
+    }
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst), _mm_packus_epi16(V0, V1));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + 16), _mm_packus_epi16(V2, V3));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + Count - 32), _mm_packus_epi16(V4, V5));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(Dst + Count - 16), _mm_packus_epi16(V6, V7));
+    return true;
+  }
+  return narrow_utf16_ascii_simd_long(SrcBytes, Dst, Count);
 }
 
 [[nodiscard]] inline bool widen_ascii_utf16_simd(const uint8_t* Src, uint8_t* DstBytes,
@@ -1692,6 +1855,734 @@ template <typename T, bool CheckLarge>
         fields);
     return err;
   }
+}
+
+// ============================================================================
+// Small-Message Upper Bound + Single-Pointer Fast Encoder (<= 1024B)
+// ============================================================================
+
+inline constexpr size_t kSmallFastBufCap = 1024u;
+inline constexpr size_t kSmallFastSentinel = 2048u;
+
+template <typename ValT, WireOverride Override>
+consteval size_t ue_scalar_max_wire_bytes() {
+  constexpr uint8_t wt = ue_scalar_wire_type<ValT, Override>();
+  if constexpr (wt == WireFixed32 || wt == WireSfixed32 || wt == WireFloat32) {
+    return 4u;
+  } else if constexpr (wt == WireFixed64 || wt == WireSfixed64 || wt == WireFloat64) {
+    return 8u;
+  } else if constexpr (wt == WireUint || wt == WireSint) {
+    if constexpr (sizeof(ValT) == 1) {
+      return 2u;
+    } else if constexpr (sizeof(ValT) == 2) {
+      return 4u;
+    } else {
+      return 9u;
+    }
+  } else {
+    return 1u;
+  }
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* write_varint_ptr_fast(
+    uint8_t* OMNIBUF_RESTRICT dst, uint64_t v) noexcept {
+  if (v <= 127u) {
+    *dst = static_cast<uint8_t>((v << 1) | 1u);
+    return dst + 1;
+  }
+  if (v <= 16383u) {
+    write_u16_le(dst, static_cast<uint16_t>((v << 2) | 2u));
+    return dst + 2;
+  }
+  if (v <= 536870911u) {
+    write_u32_le(dst, static_cast<uint32_t>((v << 3) | 4u));
+    return dst + 4;
+  }
+  dst[0] = 0x00;
+  write_u64_le(dst + 1, v);
+  return dst + 9;
+}
+
+template <typename FieldT>
+consteval bool ue_field_is_leaf_small() {
+  if constexpr (IsSubMsgLikeV<FieldT> || IsSmartPtrLikeV<FieldT> || IsAnyMapContainerV<FieldT>) {
+    return false;
+  } else if constexpr (IsOptionalLikeV<FieldT>) {
+    return ue_field_is_leaf_small<typename UnrealPointee<FieldT>::type>();
+  } else if constexpr (IsAnySequenceV<FieldT>) {
+    return ue_field_is_leaf_small<typename SequenceElem<FieldT>::type>();
+  } else {
+    return true;
+  }
+}
+
+template <typename T, typename Tuple, size_t... Is>
+consteval bool ue_tuple_is_leaf_small(std::index_sequence<Is...>) {
+  return (ue_field_is_leaf_small<std::remove_cvref_t<
+              decltype(std::declval<T>().*
+                       (std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::member))>>() &&
+          ...);
+}
+
+template <typename T>
+consteval bool ue_is_leaf_struct_small() {
+  if constexpr (std::is_same_v<T, FColor>) {
+    return true;
+  } else if constexpr (std::is_same_v<T, FTransform>) {
+    return false;
+  } else if constexpr (RegisteredStruct<T>) {
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return ue_tuple_is_leaf_small<T, Tuple>(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  } else {
+    return false;
+  }
+}
+
+template <typename FieldT>
+consteval bool ue_field_is_shallow_small() {
+  if constexpr (IsAnyMapContainerV<FieldT>) {
+    return false;
+  } else if constexpr (IsSubMsgLikeV<FieldT>) {
+    return ue_is_leaf_struct_small<FieldT>();
+  } else if constexpr (IsOptionalLikeV<FieldT> || IsSmartPtrLikeV<FieldT>) {
+    return ue_field_is_shallow_small<typename UnrealPointee<FieldT>::type>();
+  } else if constexpr (IsAnySequenceV<FieldT>) {
+    return ue_field_is_shallow_small<typename SequenceElem<FieldT>::type>();
+  } else {
+    return true;
+  }
+}
+
+template <typename T, typename Tuple, size_t... Is>
+consteval bool ue_tuple_is_shallow_small(std::index_sequence<Is...>) {
+  return (ue_field_is_shallow_small<std::remove_cvref_t<
+              decltype(std::declval<T>().*
+                       (std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::member))>>() &&
+          ...);
+}
+
+template <typename T>
+consteval bool ue_is_shallow_struct_small() {
+  if constexpr (std::is_same_v<T, FColor> || std::is_same_v<T, FTransform>) {
+    return true;
+  } else if constexpr (RegisteredStruct<T>) {
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return ue_tuple_is_shallow_small<T, Tuple>(
+        std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  } else {
+    return false;
+  }
+}
+
+template <typename T>
+[[nodiscard]] inline size_t ue_max_wire_size_small(const T& msg, int depth = 0) noexcept;
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline size_t ue_max_wire_size_small_leaf(const T& msg,
+                                                                              int depth) noexcept;
+
+template <uint32_t FieldNum, WireOverride Override, WireOverride KeyOverride, typename FieldT>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline size_t ue_field_max_wire_size_small(const FieldT& value,
+                                                                               int depth) noexcept {
+  if constexpr (IsSubMsgLikeV<FieldT>) {
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireSubMsg);
+    size_t Sub = 0;
+    if constexpr (ue_is_leaf_struct_small<FieldT>()) {
+      Sub = ue_max_wire_size_small_leaf(value, depth + 1);
+    } else {
+      Sub = ue_max_wire_size_small(value, depth + 1);
+    }
+    if (Sub > kSmallFastBufCap) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    return kTagSz + 2u + Sub;
+  } else if constexpr (IsOptionalLikeV<FieldT> || IsSmartPtrLikeV<FieldT>) {
+    if (!static_cast<bool>(value)) {
+      return 0u;
+    }
+    return ue_field_max_wire_size_small<FieldNum, Override, KeyOverride>(*value, depth);
+  } else if constexpr (IsAnyMapContainerV<FieldT>) {
+    (void)value;
+    (void)depth;
+    return kSmallFastSentinel;
+  } else if constexpr (IsAnySequenceV<FieldT>) {
+    if (depth + 1 > MAX_CONTAINER_DEPTH) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    using Elem = typename SequenceElem<FieldT>::type;
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireArray);
+    const size_t Count = ue_len(value);
+    if (Count > 64u) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    if constexpr (IsSubMsgLikeV<Elem>) {
+      if (depth + 2 > MAX_CONTAINER_DEPTH) [[unlikely]] {
+        return kSmallFastSentinel;
+      }
+      size_t Total = kTagSz + 4u;
+      for (const auto& ElemVal : value) {
+        size_t Es = 0;
+        if constexpr (ue_is_leaf_struct_small<Elem>()) {
+          Es = ue_max_wire_size_small_leaf(ElemVal, depth + 2);
+        } else {
+          Es = ue_max_wire_size_small(ElemVal, depth + 2);
+        }
+        if (Es > kSmallFastBufCap) [[unlikely]] {
+          return kSmallFastSentinel;
+        }
+        Total += 2u + Es;
+      }
+      return Total;
+    } else if constexpr (IsSmartPtrLikeV<Elem>) {
+      if (depth + 2 > MAX_CONTAINER_DEPTH) [[unlikely]] {
+        return kSmallFastSentinel;
+      }
+      size_t Total = kTagSz + 4u;
+      for (const auto& ElemVal : value) {
+        if (!static_cast<bool>(ElemVal)) {
+          Total += 2u;
+        } else {
+          const size_t Es = ue_max_wire_size_small(*ElemVal, depth + 2);
+          if (Es > kSmallFastBufCap) [[unlikely]] {
+            return kSmallFastSentinel;
+          }
+          Total += 2u + Es;
+        }
+      }
+      return Total;
+    } else if constexpr (IsAnySequenceV<Elem> || IsAnyMapContainerV<Elem> ||
+                         std::is_same_v<Elem, FName>) {
+      return kSmallFastSentinel;
+    } else if constexpr (std::is_same_v<Elem, FString>) {
+      size_t Total = kTagSz + 4u;
+      for (const auto& S : value) {
+        const uint32_t Slen = static_cast<uint32_t>(S.Len());
+        if (Slen > kSmallFastBufCap) [[unlikely]] {
+          return kSmallFastSentinel;
+        }
+        Total += 2u + static_cast<size_t>(Slen);
+      }
+      return Total;
+    } else if constexpr (omnibuf::detail::IsStringLikeV<Elem>) {
+      size_t Total = kTagSz + 4u;
+      for (const auto& S : value) {
+        if (S.size() > kSmallFastBufCap) [[unlikely]] {
+          return kSmallFastSentinel;
+        }
+        Total += 2u + S.size();
+      }
+      return Total;
+    } else if constexpr (IsAnyBytesV<Elem>) {
+      size_t Total = kTagSz + 4u;
+      for (const auto& B : value) {
+        const size_t Blen = ue_len(B);
+        if (Blen > kSmallFastBufCap) [[unlikely]] {
+          return kSmallFastSentinel;
+        }
+        Total += 2u + Blen;
+      }
+      return Total;
+    } else if constexpr (std::is_same_v<Elem, bool>) {
+      return kTagSz + 4u + Count;
+    } else {
+      constexpr size_t kElemMax = ue_scalar_max_wire_bytes<Elem, Override>();
+      return kTagSz + 4u + Count * kElemMax;
+    }
+  } else if constexpr (std::is_same_v<FieldT, bool>) {
+    (void)value;
+    (void)depth;
+    return varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireBoolTrue);
+  } else if constexpr (std::is_same_v<FieldT, FString>) {
+    (void)depth;
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireString);
+    const uint32_t Slen = static_cast<uint32_t>(value.Len());
+    if (Slen > kSmallFastBufCap) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    return kTagSz + 2u + static_cast<size_t>(Slen);
+  } else if constexpr (std::is_same_v<FieldT, FName>) {
+    (void)value;
+    (void)depth;
+    return kSmallFastSentinel;
+  } else if constexpr (omnibuf::detail::IsStringLikeV<FieldT>) {
+    (void)depth;
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireString);
+    if (value.size() > kSmallFastBufCap) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    return kTagSz + 2u + value.size();
+  } else if constexpr (IsAnyBytesV<FieldT>) {
+    (void)depth;
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | WireBytes);
+    const size_t Blen = ue_len(value);
+    if (Blen > kSmallFastBufCap) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    return kTagSz + 2u + Blen;
+  } else {
+    (void)value;
+    (void)depth;
+    constexpr uint8_t kWt = ue_scalar_wire_type<FieldT, Override>();
+    constexpr size_t kTagSz = varint_size((static_cast<uint64_t>(FieldNum) << 4) | kWt);
+    return kTagSz + ue_scalar_max_wire_bytes<FieldT, Override>();
+  }
+}
+
+template <typename Tuple, typename T, size_t... Is>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline size_t ue_max_wire_size_small_fields(
+    const T& msg, int depth, std::index_sequence<Is...>) noexcept {
+  return (size_t{0} + ... +
+          ue_field_max_wire_size_small<
+              std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::number,
+              std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::wire_override,
+              std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::key_wire_override>(
+              msg.*(std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>::member), depth));
+}
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline size_t ue_max_wire_size_small_leaf(const T& msg,
+                                                                              int depth) noexcept {
+  if (depth > MAX_CONTAINER_DEPTH) [[unlikely]] {
+    return kSmallFastSentinel;
+  }
+  if constexpr (std::is_same_v<T, FColor>) {
+    (void)msg;
+    return 12u;
+  } else {
+    static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                  "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return ue_max_wire_size_small_fields<Tuple>(
+        msg, depth, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  }
+}
+
+template <typename T>
+[[nodiscard]] inline size_t ue_max_wire_size_small(const T& msg, int depth) noexcept {
+  if (depth > MAX_CONTAINER_DEPTH) [[unlikely]] {
+    return kSmallFastSentinel;
+  }
+  if constexpr (std::is_same_v<T, FColor>) {
+    (void)msg;
+    return 12u;
+  } else if constexpr (std::is_same_v<T, FTransform>) {
+    (void)msg;
+    if (depth + 1 > MAX_CONTAINER_DEPTH) [[unlikely]] {
+      return kSmallFastSentinel;
+    }
+    return 99u;
+  } else {
+    static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                  "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return ue_max_wire_size_small_fields<Tuple>(
+        msg, depth, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  }
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* write_fstring_ptr_fast(
+    uint8_t* OMNIBUF_RESTRICT p, const FString& val) noexcept {
+  const int32 Len = val.Len();
+  if (Len <= 0) {
+    *p++ = 1u;
+    return p;
+  }
+  const size_t N = static_cast<size_t>(Len);
+  if constexpr (sizeof(TCHAR) == 2) {
+    if (N <= 127u) [[likely]] {
+      *p++ = static_cast<uint8_t>((N << 1) | 1u);
+    } else {
+      write_u16_le(p, static_cast<uint16_t>((N << 2) | 2u));
+      p += 2;
+    }
+    if (!narrow_utf16_ascii_simd(reinterpret_cast<const uint8_t*>(*val), p, N)) [[unlikely]] {
+      return nullptr;
+    }
+    return p + N;
+  } else if constexpr (sizeof(TCHAR) == 4) {
+    p = write_varint_ptr_fast(p, N);
+    const TCHAR* Ptr = *val;
+    for (size_t i = 0; i < N; ++i) {
+      const uint32_t Cp = static_cast<uint32_t>(Ptr[i]);
+      if (Cp >= 0x80u) [[unlikely]] {
+        return nullptr;
+      }
+      p[i] = static_cast<uint8_t>(Cp);
+    }
+    return p + N;
+  } else {
+    return write_utf8_len_bytes_raw(p, reinterpret_cast<const char*>(*val), N);
+  }
+}
+
+template <typename T>
+[[nodiscard]] inline uint8_t* encode_ue_submsg_ptr_fast(uint8_t* OMNIBUF_RESTRICT p,
+                                                        const T& msg) noexcept;
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* encode_ue_submsg_ptr_fast_leaf(
+    uint8_t* OMNIBUF_RESTRICT p, const T& msg) noexcept;
+
+template <uint32_t FieldNum, WireOverride Override, WireOverride KeyOverride, typename FieldT>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* encode_ue_field_ptr_fast(
+    uint8_t* OMNIBUF_RESTRICT p, const FieldT& value) noexcept {
+  if constexpr (IsSubMsgLikeV<FieldT>) {
+    p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | WireSubMsg>(p);
+    uint8_t* const SubStart = p;
+    if constexpr (ue_is_leaf_struct_small<FieldT>()) {
+      p = encode_ue_submsg_ptr_fast_leaf(p + 2, value);
+    } else {
+      p = encode_ue_submsg_ptr_fast(p + 2, value);
+    }
+    if (p == nullptr) [[unlikely]] {
+      return nullptr;
+    }
+    const size_t Slen = static_cast<size_t>(p - (SubStart + 2));
+    write_u16_le(SubStart, static_cast<uint16_t>((Slen << 2) | 2u));
+    return p;
+  } else if constexpr (IsOptionalLikeV<FieldT> || IsSmartPtrLikeV<FieldT>) {
+    if (!static_cast<bool>(value)) {
+      return p;
+    }
+    return encode_ue_field_ptr_fast<FieldNum, Override, KeyOverride>(p, *value);
+  } else if constexpr (IsAnyMapContainerV<FieldT>) {
+    (void)p;
+    (void)value;
+    return nullptr;
+  } else if constexpr (IsAnySequenceV<FieldT>) {
+    using Elem = typename SequenceElem<FieldT>::type;
+    if constexpr (IsAnySequenceV<Elem> || IsAnyMapContainerV<Elem> || std::is_same_v<Elem, FName>) {
+      (void)p;
+      (void)value;
+      return nullptr;
+    } else {
+      constexpr uint8_t kElemWt = ue_container_value_wire_type<Elem, Override>();
+      const size_t Count = ue_len(value);
+      p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | WireArray>(p);
+      uint8_t* const ArrStart = p;
+      p += 2;
+      *p++ = kElemWt;
+      *p++ = static_cast<uint8_t>((Count << 1) | 1u);
+      if constexpr (IsSubMsgLikeV<Elem>) {
+        for (const auto& ElemVal : value) {
+          uint8_t* const ElemStart = p;
+          if constexpr (ue_is_leaf_struct_small<Elem>()) {
+            p = encode_ue_submsg_ptr_fast_leaf(p + 2, ElemVal);
+          } else {
+            p = encode_ue_submsg_ptr_fast(p + 2, ElemVal);
+          }
+          if (p == nullptr) [[unlikely]] {
+            return nullptr;
+          }
+          const size_t Elen = static_cast<size_t>(p - (ElemStart + 2));
+          write_u16_le(ElemStart, static_cast<uint16_t>((Elen << 2) | 2u));
+        }
+      } else if constexpr (IsSmartPtrLikeV<Elem>) {
+        for (const auto& ElemVal : value) {
+          uint8_t* const ElemStart = p;
+          if (!static_cast<bool>(ElemVal)) {
+            write_u16_le(ElemStart, 2u);
+            p += 2;
+          } else {
+            p = encode_ue_submsg_ptr_fast(p + 2, *ElemVal);
+            if (p == nullptr) [[unlikely]] {
+              return nullptr;
+            }
+            const size_t Elen = static_cast<size_t>(p - (ElemStart + 2));
+            write_u16_le(ElemStart, static_cast<uint16_t>((Elen << 2) | 2u));
+          }
+        }
+      } else if constexpr (std::is_same_v<Elem, FString>) {
+        for (const auto& S : value) {
+          p = write_fstring_ptr_fast(p, S);
+          if (p == nullptr) [[unlikely]] {
+            return nullptr;
+          }
+        }
+      } else if constexpr (omnibuf::detail::IsStringLikeV<Elem>) {
+        for (const auto& S : value) {
+          p = write_utf8_len_bytes_raw(p, S.data(), S.size());
+          if (p == nullptr) [[unlikely]] {
+            return nullptr;
+          }
+        }
+      } else if constexpr (IsAnyBytesV<Elem>) {
+        for (const auto& B : value) {
+          const size_t Blen = ue_len(B);
+          p = write_varint_ptr_fast(p, Blen);
+          if (Blen > 0) {
+            std::memcpy(p, ue_data(B), Blen);
+            p += Blen;
+          }
+        }
+      } else if constexpr (std::is_same_v<Elem, bool>) {
+        for (bool V : value) {
+          *p++ = V ? uint8_t{1} : uint8_t{0};
+        }
+      } else if constexpr (kElemWt == WireUint) {
+        for (const auto V : value) {
+          p = write_varint_ptr_fast(p, static_cast<uint64_t>(V));
+        }
+      } else if constexpr (kElemWt == WireSint) {
+        for (const auto V : value) {
+          p = write_varint_ptr_fast(p, encode_zigzag(static_cast<int64_t>(V)));
+        }
+      } else if constexpr (kElemWt == WireFixed32 || kElemWt == WireSfixed32 ||
+                           kElemWt == WireFloat32) {
+        if constexpr (std::endian::native == std::endian::little && sizeof(Elem) == 4) {
+          if (Count > 0) {
+            std::memcpy(p, ue_data(value), Count * 4);
+            p += Count * 4;
+          }
+        } else {
+          for (const auto V : value) {
+            if constexpr (std::is_same_v<Elem, float>) {
+              write_u32_le(p, float32_to_bits(V));
+            } else {
+              write_u32_le(p, static_cast<uint32_t>(V));
+            }
+            p += 4;
+          }
+        }
+      } else if constexpr (kElemWt == WireFixed64 || kElemWt == WireSfixed64 ||
+                           kElemWt == WireFloat64) {
+        if constexpr (std::endian::native == std::endian::little && sizeof(Elem) == 8) {
+          if (Count > 0) {
+            std::memcpy(p, ue_data(value), Count * 8);
+            p += Count * 8;
+          }
+        } else {
+          for (const auto V : value) {
+            if constexpr (std::is_same_v<Elem, double>) {
+              write_u64_le(p, float64_to_bits(V));
+            } else {
+              write_u64_le(p, static_cast<uint64_t>(V));
+            }
+            p += 8;
+          }
+        }
+      }
+      const size_t Alen = static_cast<size_t>(p - (ArrStart + 2));
+      write_u16_le(ArrStart, static_cast<uint16_t>((Alen << 2) | 2u));
+      return p;
+    }
+  } else if constexpr (std::is_same_v<FieldT, bool>) {
+    constexpr uint64_t kTagFalse = (static_cast<uint64_t>(FieldNum) << 4) | WireBoolFalse;
+    constexpr uint64_t kTagTrue = (static_cast<uint64_t>(FieldNum) << 4) | WireBoolTrue;
+    constexpr size_t kTagLen = varint_size(kTagTrue);
+    if constexpr (kTagLen == 1) {
+      *p++ = static_cast<uint8_t>(((value ? kTagTrue : kTagFalse) << 1) | 1u);
+      return p;
+    } else if constexpr (kTagLen == 2) {
+      write_u16_le(p, static_cast<uint16_t>(((value ? kTagTrue : kTagFalse) << 2) | 2u));
+      return p + 2;
+    } else {
+      return value ? write_const_varint_raw<kTagTrue>(p) : write_const_varint_raw<kTagFalse>(p);
+    }
+  } else if constexpr (std::is_same_v<FieldT, FString>) {
+    p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | WireString>(p);
+    return write_fstring_ptr_fast(p, value);
+  } else if constexpr (std::is_same_v<FieldT, FName>) {
+    (void)p;
+    (void)value;
+    return nullptr;
+  } else if constexpr (omnibuf::detail::IsStringLikeV<FieldT>) {
+    p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | WireString>(p);
+    return write_utf8_len_bytes_raw(p, value.data(), value.size());
+  } else if constexpr (IsAnyBytesV<FieldT>) {
+    p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | WireBytes>(p);
+    const size_t Blen = ue_len(value);
+    p = write_varint_ptr_fast(p, Blen);
+    if (Blen > 0) {
+      std::memcpy(p, ue_data(value), Blen);
+      p += Blen;
+    }
+    return p;
+  } else {
+    constexpr uint8_t kWt = ue_scalar_wire_type<FieldT, Override>();
+    p = write_const_varint_raw<(static_cast<uint64_t>(FieldNum) << 4) | kWt>(p);
+    if constexpr (kWt == WireUint) {
+      return write_varint_ptr_fast(p, static_cast<uint64_t>(value));
+    } else if constexpr (kWt == WireSint) {
+      return write_varint_ptr_fast(p, encode_zigzag(static_cast<int64_t>(value)));
+    } else if constexpr (kWt == WireFixed32 || kWt == WireSfixed32) {
+      write_u32_le(p, static_cast<uint32_t>(value));
+      return p + 4;
+    } else if constexpr (kWt == WireFloat32) {
+      write_u32_le(p, float32_to_bits(value));
+      return p + 4;
+    } else if constexpr (kWt == WireFixed64 || kWt == WireSfixed64) {
+      write_u64_le(p, static_cast<uint64_t>(value));
+      return p + 8;
+    } else if constexpr (kWt == WireFloat64) {
+      write_u64_le(p, float64_to_bits(value));
+      return p + 8;
+    }
+    return p;
+  }
+}
+
+template <typename FD, typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool encode_one_ue_fd_ptr_fast(
+    uint8_t* OMNIBUF_RESTRICT& p, const T& msg) noexcept {
+  p = encode_ue_field_ptr_fast<FD::number, FD::wire_override, FD::key_wire_override>(
+      p, msg.*(FD::member));
+  return p != nullptr;
+}
+
+template <typename Tuple, typename T, size_t... Is>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* encode_ue_struct_fields_ptr_fast(
+    uint8_t* OMNIBUF_RESTRICT p, const T& msg, std::index_sequence<Is...>) noexcept {
+  const bool Ok =
+      (encode_one_ue_fd_ptr_fast<std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>>(p, msg) &&
+       ...);
+  return Ok ? p : nullptr;
+}
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* encode_ue_submsg_ptr_fast_leaf(
+    uint8_t* OMNIBUF_RESTRICT p, const T& msg) noexcept {
+  if constexpr (std::is_same_v<T, FColor>) {
+    p = write_const_varint_raw<(1ULL << 4) | WireUint>(p);
+    p = write_varint_ptr_fast(p, static_cast<uint64_t>(msg.R));
+    p = write_const_varint_raw<(2ULL << 4) | WireUint>(p);
+    p = write_varint_ptr_fast(p, static_cast<uint64_t>(msg.G));
+    p = write_const_varint_raw<(3ULL << 4) | WireUint>(p);
+    p = write_varint_ptr_fast(p, static_cast<uint64_t>(msg.B));
+    p = write_const_varint_raw<(4ULL << 4) | WireUint>(p);
+    p = write_varint_ptr_fast(p, static_cast<uint64_t>(msg.A));
+    return p;
+  } else {
+    static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                  "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return encode_ue_struct_fields_ptr_fast<Tuple>(
+        p, msg, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  }
+}
+
+template <typename T>
+[[nodiscard]] inline uint8_t* encode_ue_submsg_ptr_fast(uint8_t* OMNIBUF_RESTRICT p,
+                                                        const T& msg) noexcept {
+  if constexpr (std::is_same_v<T, FColor>) {
+    return encode_ue_submsg_ptr_fast_leaf(p, msg);
+  } else if constexpr (std::is_same_v<T, FTransform>) {
+    const FQuat Rot = msg.GetRotation();
+    const FVector Trans = msg.GetTranslation();
+    const FVector Scale = msg.GetScale3D();
+    p = encode_ue_field_ptr_fast<1, WireOverride::Default, WireOverride::Default>(p, Rot);
+    if (p == nullptr) [[unlikely]] {
+      return nullptr;
+    }
+    p = encode_ue_field_ptr_fast<2, WireOverride::Default, WireOverride::Default>(p, Trans);
+    if (p == nullptr) [[unlikely]] {
+      return nullptr;
+    }
+    return encode_ue_field_ptr_fast<3, WireOverride::Default, WireOverride::Default>(p, Scale);
+  } else {
+    static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                  "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+    using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+    return encode_ue_struct_fields_ptr_fast<Tuple>(
+        p, msg, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+  }
+}
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline size_t ue_max_wire_size_small_root(
+    const T& msg) noexcept {
+  if constexpr (ue_is_shallow_struct_small<T>()) {
+    if constexpr (std::is_same_v<T, FColor>) {
+      (void)msg;
+      return 12u;
+    } else if constexpr (std::is_same_v<T, FTransform>) {
+      (void)msg;
+      return 99u;
+    } else {
+      static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                    "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+      using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+      return ue_max_wire_size_small_fields<Tuple>(
+          msg, 0, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+    }
+  } else {
+    return ue_max_wire_size_small(msg, 0);
+  }
+}
+
+template <typename T>
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline uint8_t* encode_ue_submsg_ptr_fast_root(
+    uint8_t* OMNIBUF_RESTRICT p, const T& msg) noexcept {
+  if constexpr (ue_is_shallow_struct_small<T>()) {
+    if constexpr (std::is_same_v<T, FColor>) {
+      return encode_ue_submsg_ptr_fast_leaf(p, msg);
+    } else if constexpr (std::is_same_v<T, FTransform>) {
+      const FQuat Rot = msg.GetRotation();
+      const FVector Trans = msg.GetTranslation();
+      const FVector Scale = msg.GetScale3D();
+      p = encode_ue_field_ptr_fast<1, WireOverride::Default, WireOverride::Default>(p, Rot);
+      if (p == nullptr) [[unlikely]] {
+        return nullptr;
+      }
+      p = encode_ue_field_ptr_fast<2, WireOverride::Default, WireOverride::Default>(p, Trans);
+      if (p == nullptr) [[unlikely]] {
+        return nullptr;
+      }
+      return encode_ue_field_ptr_fast<3, WireOverride::Default, WireOverride::Default>(p, Scale);
+    } else {
+      static_assert(omnibuf::detail::validate_struct_fields<T>(),
+                    "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
+      using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
+      return encode_ue_struct_fields_ptr_fast<Tuple>(
+          p, msg, std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+    }
+  } else {
+    return encode_ue_submsg_ptr_fast(p, msg);
+  }
+}
+
+template <typename T>
+[[nodiscard]] OMNIBUF_NOINLINE inline Result<void> marshal_into_slow(const T& Msg,
+                                                                     std::vector<uint8_t>& Dst,
+                                                                     MarshalOptions Opts) {
+  Dst.clear();
+  if (Opts.self_describing) {
+    if (Dst.capacity() < 512) {
+      Dst.reserve(512);
+    }
+    std::set<const void*> active;
+    bool cyclic = false;
+    auto meta = build_ue_type_schema_meta<T>(1, active, &cyclic);
+    if (cyclic) {
+      meta = build_ue_value_schema_meta(Msg, 1);
+    }
+    if (meta) {
+      auto f0_res = try_append_field0_schema_meta(Dst, *meta);
+      if (!f0_res) {
+        return Error{f0_res.error()};
+      }
+    }
+  }
+  MarshalOptions BodyOpts = Opts;
+  BodyOpts.self_describing = false;
+  const size_t RootHint = ue_submsg_size_hint(Msg, 0);
+  if (RootHint <= 14000u) [[likely]] {
+    FastWriter w(Dst, 0);
+    const char* err = encode_ue_submsg_body<T, false>(w, Msg, BodyOpts, 0);
+    if (err != nullptr) [[unlikely]] {
+      return Error{err};
+    }
+    w.finish();
+    return Result<void>::success();
+  }
+  const size_t Pad = (RootHint <= SIZE_MAX - 512u) ? (RootHint + 512u) : RootHint;
+  FastWriter w(Dst, Pad);
+  const char* err = encode_ue_submsg_body<T, true>(w, Msg, BodyOpts, 0);
+  if (err != nullptr) [[unlikely]] {
+    return Error{err};
+  }
+  w.finish();
+  return Result<void>::success();
 }
 
 // ============================================================================
@@ -3081,49 +3972,39 @@ template <typename T>
   requires detail::IsSubMsgLikeV<T>
 [[nodiscard]] inline Result<void> MarshalInto(const T& Msg, std::vector<uint8_t>& Dst,
                                               MarshalOptions Opts = {}) {
-  Dst.clear();
-  if (Opts.self_describing) {
-    if (Dst.capacity() < 512) {
-      Dst.reserve(512);
-    }
-    std::set<const void*> active;
-    bool cyclic = false;
-    auto meta = detail::build_ue_type_schema_meta<T>(1, active, &cyclic);
-    if (cyclic) {
-      meta = detail::build_ue_value_schema_meta(Msg, 1);
-    }
-    if (meta) {
-      auto f0_res = try_append_field0_schema_meta(Dst, *meta);
-      if (!f0_res)
-        return Error{f0_res.error()};
+  if (!Opts.self_describing) [[likely]] {
+    if (detail::ue_max_wire_size_small_root(Msg) <= detail::kSmallFastBufCap) [[likely]] {
+      uint8_t Buf[detail::kSmallFastBufCap];
+      uint8_t* End = detail::encode_ue_submsg_ptr_fast_root(Buf, Msg);
+      if (End != nullptr) [[likely]] {
+        Dst.assign(Buf, End);
+        return Result<void>::success();
+      }
     }
   }
-  MarshalOptions BodyOpts = Opts;
-  BodyOpts.self_describing = false;
-  const size_t RootHint = detail::ue_submsg_size_hint(Msg, 0);
-  if (RootHint <= 14000u) [[likely]] {
-    FastWriter w(Dst, 0);
-    const char* err = detail::encode_ue_submsg_body<T, false>(w, Msg, BodyOpts, 0);
-    if (err != nullptr) [[unlikely]]
-      return Error{err};
-    w.finish();
-    return Result<void>::success();
-  }
-  const size_t Pad = (RootHint <= SIZE_MAX - 512u) ? (RootHint + 512u) : RootHint;
-  FastWriter w(Dst, Pad);
-  const char* err = detail::encode_ue_submsg_body<T, true>(w, Msg, BodyOpts, 0);
-  if (err != nullptr) [[unlikely]]
-    return Error{err};
-  w.finish();
-  return Result<void>::success();
+  return detail::marshal_into_slow(Msg, Dst, Opts);
 }
 
 template <typename T>
   requires detail::IsSubMsgLikeV<T>
 [[nodiscard]] inline Result<void> MarshalInto(const T& Msg, TArray<uint8>& OutBytes,
                                               MarshalOptions Opts = {}) {
+  if (!Opts.self_describing) [[likely]] {
+    if (detail::ue_max_wire_size_small_root(Msg) <= detail::kSmallFastBufCap) [[likely]] {
+      uint8_t Buf[detail::kSmallFastBufCap];
+      uint8_t* End = detail::encode_ue_submsg_ptr_fast_root(Buf, Msg);
+      if (End != nullptr) [[likely]] {
+        const size_t N = static_cast<size_t>(End - Buf);
+        OutBytes.SetNumUninitialized(static_cast<int32>(N));
+        if (N > 0) {
+          std::memcpy(OutBytes.GetData(), Buf, N);
+        }
+        return Result<void>::success();
+      }
+    }
+  }
   std::vector<uint8_t> Scratch;
-  auto Res = MarshalInto(Msg, Scratch, Opts);
+  auto Res = detail::marshal_into_slow(Msg, Scratch, Opts);
   if (!Res) {
     return Res;
   }
@@ -3141,8 +4022,17 @@ template <typename T>
   requires detail::IsSubMsgLikeV<T>
 [[nodiscard]] inline Result<std::vector<uint8_t>> MarshalToVector(const T& Msg,
                                                                   MarshalOptions Opts = {}) {
+  if (!Opts.self_describing) [[likely]] {
+    if (detail::ue_max_wire_size_small_root(Msg) <= detail::kSmallFastBufCap) [[likely]] {
+      uint8_t Buf[detail::kSmallFastBufCap];
+      uint8_t* End = detail::encode_ue_submsg_ptr_fast_root(Buf, Msg);
+      if (End != nullptr) [[likely]] {
+        return std::vector<uint8_t>(Buf, End);
+      }
+    }
+  }
   std::vector<uint8_t> Dst;
-  auto Res = MarshalInto(Msg, Dst, Opts);
+  auto Res = detail::marshal_into_slow(Msg, Dst, Opts);
   if (!Res) {
     return Error{Res.error()};
   }

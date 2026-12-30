@@ -13,22 +13,22 @@
       "results": [
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 199,
-          "opsPerSec": 5024204,
+          "nsPerOp": 112,
+          "opsPerSec": 8941283,
           "wireBytes": 366,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 249,
-          "opsPerSec": 4022630,
+          "nsPerOp": 324,
+          "opsPerSec": 3085364,
           "wireBytes": 341
         },
         {
           "name": "JSON",
-          "nsPerOp": 457,
-          "opsPerSec": 2185847,
+          "nsPerOp": 591,
+          "opsPerSec": 1692035,
           "wireBytes": 803
         }
       ]
@@ -40,20 +40,20 @@
       "results": [
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 416,
-          "opsPerSec": 2404159,
+          "nsPerOp": 534,
+          "opsPerSec": 1871728,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 839,
-          "opsPerSec": 1191968
+          "nsPerOp": 1091,
+          "opsPerSec": 916420
         },
         {
           "name": "JSON",
-          "nsPerOp": 1625,
-          "opsPerSec": 615315
+          "nsPerOp": 2117,
+          "opsPerSec": 472298
         }
       ]
     },
@@ -64,26 +64,26 @@
       "results": [
         {
           "name": "OmniBuf (Opaque)",
-          "nsPerOp": 56,
-          "opsPerSec": 17934880,
+          "nsPerOp": 55,
+          "opsPerSec": 18195922,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 414,
-          "opsPerSec": 2413935,
+          "nsPerOp": 537,
+          "opsPerSec": 1862755,
           "highlight": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 834,
-          "opsPerSec": 1198941
+          "nsPerOp": 1097,
+          "opsPerSec": 911470
         },
         {
           "name": "JSON",
-          "nsPerOp": 1616,
-          "opsPerSec": 618782
+          "nsPerOp": 2109,
+          "opsPerSec": 474146
         }
       ]
     },
@@ -94,26 +94,26 @@
       "results": [
         {
           "name": "OmniBuf (Opaque)",
-          "nsPerOp": 228,
-          "opsPerSec": 4388844,
+          "nsPerOp": 293,
+          "opsPerSec": 3418655,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 617,
-          "opsPerSec": 1620392,
+          "nsPerOp": 650,
+          "opsPerSec": 1537721,
           "highlight": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 1098,
-          "opsPerSec": 910789
+          "nsPerOp": 1436,
+          "opsPerSec": 696447
         },
         {
           "name": "JSON",
-          "nsPerOp": 2127,
-          "opsPerSec": 470101
+          "nsPerOp": 2736,
+          "opsPerSec": 365468
         }
       ]
     },
@@ -124,22 +124,22 @@
       "results": [
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 2370,
-          "opsPerSec": 421882,
+          "nsPerOp": 3041,
+          "opsPerSec": 328821,
           "wireBytes": 39256,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 2567,
-          "opsPerSec": 389586,
+          "nsPerOp": 3122,
+          "opsPerSec": 320324,
           "wireBytes": 39227
         },
         {
           "name": "JSON",
-          "nsPerOp": 39177,
-          "opsPerSec": 25525,
+          "nsPerOp": 51093,
+          "opsPerSec": 19572,
           "wireBytes": 39681
         }
       ]
@@ -151,29 +151,29 @@
       "results": [
         {
           "name": "OmniBuf (Opaque)",
-          "nsPerOp": 852,
-          "opsPerSec": 1173788,
+          "nsPerOp": 1008,
+          "opsPerSec": 992182,
           "wireBytes": 21935,
           "highlight": true,
           "baseline": true
         },
         {
           "name": "OmniBuf (Unreal C++20 Struct)",
-          "nsPerOp": 4427,
-          "opsPerSec": 225887,
+          "nsPerOp": 5840,
+          "opsPerSec": 171236,
           "wireBytes": 21935,
           "highlight": true
         },
         {
           "name": "Protobuf (libprotobuf)",
-          "nsPerOp": 5814,
-          "opsPerSec": 171987,
+          "nsPerOp": 7503,
+          "opsPerSec": 133272,
           "wireBytes": 21923
         },
         {
           "name": "JSON",
-          "nsPerOp": 29959,
-          "opsPerSec": 33379,
+          "nsPerOp": 38713,
+          "opsPerSec": 25831,
           "wireBytes": 23914
         }
       ]

@@ -414,7 +414,8 @@ void TestBlueprintLibraryFunctions() {
 }
 
 void TestSimdUtf16AsciiBoundaries() {
-  const size_t Lengths[] = {0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 63, 64, 65, 129, 257};
+  const size_t Lengths[] = {0,  1,  2,  3,  4,  5,  6,  7,  8,   9,   15,  16,  17,  31,
+                            32, 33, 36, 37, 63, 64, 65, 66, 127, 128, 129, 257, 1025};
   for (size_t Len : Lengths) {
     std::string Ascii(Len, 'A');
     for (size_t i = 0; i < Len; ++i) {
@@ -427,6 +428,10 @@ void TestSimdUtf16AsciiBoundaries() {
 
     std::vector<uint8_t> Buf;
     CHECK(omnibuf::unreal::MarshalInto(In, Buf).ok());
+
+    auto VecEnc = omnibuf::unreal::MarshalToVector(In);
+    CHECK(VecEnc.ok());
+    CHECK(VecEnc.value() == Buf);
 
     FSimdArrayTestMsg Out;
     CHECK(omnibuf::unreal::UnmarshalFresh(Buf, Out).ok());
@@ -453,6 +458,17 @@ void TestSimdUtf16AsciiBoundaries() {
     CHECK(Out.Payload == In.Payload);
     auto BackUtf8 = omnibuf::unreal::ToUtf8(Out.Payload);
     CHECK(BackUtf8.ok() && BackUtf8.value() == Mixed);
+
+    // Lone UTF-16 surrogate inside small-message stack fast path must fall back and fail.
+    std::u16string BadU16(Off, u'a');
+    BadU16.push_back(static_cast<char16_t>(0xD800u));
+    BadU16.append(5, u'b');
+    FSimdArrayTestMsg BadMsg;
+    BadMsg.Payload = FString(std::move(BadU16));
+    std::vector<uint8_t> BadBuf;
+    CHECK(!omnibuf::unreal::MarshalInto(BadMsg, BadBuf).ok());
+    CHECK(!omnibuf::unreal::MarshalToVector(BadMsg).ok());
+    CHECK(!omnibuf::unreal::Marshal(BadMsg).ok());
   }
 }
 
