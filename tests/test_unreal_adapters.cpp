@@ -1,11 +1,13 @@
 // Copyright OmniBuf Contributors. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "OmniBufBlueprintLibrary.h"
@@ -79,7 +81,63 @@ struct FSimdArrayTestMsg {
   TArray<double> Doubles{};
 };
 
+struct FDepthTreeNode {
+  uint32 Id = 0;
+  FString Name{};
+  int64 Weight = 0;
+  omnibuf::Box<FDepthTreeNode> Primary{};
+  TArray<FDepthTreeNode> Children{};
+  TArray<omnibuf::Box<FDepthTreeNode>> Branches{};
+  TMap<FString, uint64> Labels{};
+};
+
+struct FDepthChainNode {
+  uint32 Id = 0;
+  omnibuf::Box<FDepthChainNode> Primary{};
+};
+
+std::vector<uint8_t> DecodeHexBytes(std::string_view Hex) {
+  std::vector<uint8_t> Out;
+  Out.reserve(Hex.size() / 2);
+  auto HexVal = [](char C) -> uint8_t {
+    if (C >= '0' && C <= '9')
+      return static_cast<uint8_t>(C - '0');
+    if (C >= 'a' && C <= 'f')
+      return static_cast<uint8_t>(C - 'a' + 10);
+    if (C >= 'A' && C <= 'F')
+      return static_cast<uint8_t>(C - 'A' + 10);
+    return 0;
+  };
+  for (size_t i = 0; i + 1 < Hex.size(); i += 2) {
+    Out.push_back(static_cast<uint8_t>((HexVal(Hex[i]) << 4) | HexVal(Hex[i + 1])));
+  }
+  return Out;
+}
+
 }  // namespace
+
+template <>
+struct omnibuf::StructTraits<FDepthTreeNode> {
+  static constexpr std::string_view type_name = "omnibuf.conformance.TreeNode";
+  static constexpr auto fields() {
+    using T = FDepthTreeNode;
+    return std::make_tuple(
+        omnibuf::field<1, &T::Id>("id"), omnibuf::field<2, &T::Name>("name"),
+        omnibuf::field<3, &T::Weight, omnibuf::WireOverride::Sint>("weight"),
+        omnibuf::field<4, &T::Primary>("primary"), omnibuf::field<5, &T::Children>("children"),
+        omnibuf::field<6, &T::Branches>("branches"), omnibuf::field<7, &T::Labels>("labels"));
+  }
+};
+
+template <>
+struct omnibuf::StructTraits<FDepthChainNode> {
+  static constexpr std::string_view type_name = "omnibuf.conformance.DepthChainNode";
+  static constexpr auto fields() {
+    using T = FDepthChainNode;
+    return std::make_tuple(omnibuf::field<1, &T::Id>("id"),
+                           omnibuf::field<4, &T::Primary>("primary"));
+  }
+};
 
 template <>
 struct omnibuf::StructTraits<FSimdArrayTestMsg> {
@@ -411,6 +469,26 @@ void TestBlueprintLibraryFunctions() {
   CHECK(!UOmniBufBlueprintLibrary::EncodeJsonToOmniBuf(FString(TEXT("{\"a\":[1,\"mixed\"]}")),
                                                        BadPacket, Err));
   CHECK(!Err.IsEmpty());
+
+  // Shortest-round-trip float32 blind JSON formatting (bits 0x5a0e1bca == 1e16f must render
+  // as 10000000000000000, never the fixed-format float32 expansion 10000000272564224).
+  {
+    std::vector<uint8_t> F32Pkt;
+    omnibuf::append_tag(F32Pkt, 1, omnibuf::WireFloat32);
+    uint8_t Bits[4];
+    omnibuf::write_u32_le(Bits, 0x5a0e1bcau);
+    F32Pkt.insert(F32Pkt.end(), Bits, Bits + 4);
+
+    auto BlindJson = omnibuf::decode_blind_json(F32Pkt);
+    CHECK(BlindJson.ok());
+    CHECK(BlindJson.value() == "{\"field_1\":10000000000000000}");
+
+    FString UeJson;
+    CHECK(UOmniBufBlueprintLibrary::DecodeBlindToJson(omnibuf::unreal::ToByteArray(F32Pkt), UeJson,
+                                                      Err));
+    auto UeJsonUtf8 = omnibuf::unreal::ToUtf8(UeJson);
+    CHECK(UeJsonUtf8.ok() && UeJsonUtf8.value() == "{\"field_1\":10000000000000000}");
+  }
 }
 
 void TestSimdUtf16AsciiBoundaries() {
@@ -635,6 +713,225 @@ void TestBoundedReserveOnLargeInvalidContainers() {
   }
 }
 
+void TestTreeNodeMaxDepthAndNoExponentialBacktracking() {
+  // Exact 66-byte depth-32 and 68-byte depth-33 nested TreeNode wire payloads.
+  constexpr std::string_view kDepth32Hex =
+      "9981997d997999759971996d996999659961995d995999559951994d99499945"
+      "9941993d993999359931992d992999259921991d991999159911990d990999052103";
+  constexpr std::string_view kDepth33Hex =
+      "99859981997d997999759971996d996999659961995d995999559951994d9949"
+      "99459941993d993999359931992d992999259921991d991999159911990d990999052103";
+
+  const std::vector<uint8_t> Depth32Bytes = DecodeHexBytes(kDepth32Hex);
+  const std::vector<uint8_t> Depth33Bytes = DecodeHexBytes(kDepth33Hex);
+  CHECK(Depth32Bytes.size() == 66);
+  CHECK(Depth33Bytes.size() == 68);
+
+  // 1. Struct tier: depth 32 unmarshal succeeds, clears stale fields, and verifies leaf Id == 1.
+  //    Re-marshaling FDepthTreeNode at depth 32 fails with max_depth (matching omnibuf-go) because
+  //    struct encoding writes empty Children/Branches/Labels containers at depth 33, while depth 31
+  //    (and container-free FDepthChainNode at depth 32) marshal and round-trip cleanly.
+  {
+    FDepthTreeNode Node;
+    Node.Id = 888;
+    Node.Name = FString(TEXT("stale-node"));
+    Node.Primary = FDepthTreeNode{.Id = 444};
+
+    auto Dec = omnibuf::unreal::Unmarshal(Depth32Bytes, Node);
+    CHECK(Dec.ok());
+    CHECK(Node.Id == 0);
+    CHECK(Node.Name.IsEmpty());
+
+    const FDepthTreeNode* Cur = &Node;
+    for (int d = 0; d < 32; ++d) {
+      CHECK(static_cast<bool>(Cur->Primary));
+      Cur = Cur->Primary.get();
+    }
+    CHECK(Cur->Id == 1);
+    CHECK(!static_cast<bool>(Cur->Primary));
+
+    auto Enc32Tree = omnibuf::unreal::MarshalToVector(Node);
+    CHECK(!Enc32Tree.ok());
+    CHECK(Enc32Tree.error().find("max_depth") != std::string::npos);
+
+    // Depth-31 FDepthTreeNode (containers at depth 32) marshals and round-trips cleanly.
+    FDepthTreeNode Depth31Tree;
+    FDepthTreeNode* T31 = &Depth31Tree;
+    for (int d = 0; d < 31; ++d) {
+      T31 = &T31->Primary.emplace();
+    }
+    T31->Id = 7;
+    auto Enc31Tree = omnibuf::unreal::MarshalToVector(Depth31Tree);
+    CHECK(Enc31Tree.ok());
+    FDepthTreeNode Rt31Tree;
+    CHECK(omnibuf::unreal::Unmarshal(Enc31Tree.value(), Rt31Tree).ok());
+    const FDepthTreeNode* RtCur = &Rt31Tree;
+    for (int d = 0; d < 31; ++d) {
+      CHECK(static_cast<bool>(RtCur->Primary));
+      RtCur = RtCur->Primary.get();
+    }
+    CHECK(RtCur->Id == 7);
+    CHECK(!static_cast<bool>(RtCur->Primary));
+
+    // Container-free chain node at depth 32 round-trips both Unmarshal and Marshal cleanly.
+    FDepthChainNode Chain;
+    CHECK(omnibuf::unreal::Unmarshal(Depth32Bytes, Chain).ok());
+    auto EncChain = omnibuf::unreal::MarshalToVector(Chain);
+    CHECK(EncChain.ok());
+    FDepthChainNode RtChain;
+    CHECK(omnibuf::unreal::Unmarshal(EncChain.value(), RtChain).ok());
+    const FDepthChainNode* ChCur = &RtChain;
+    for (int d = 0; d < 32; ++d) {
+      CHECK(static_cast<bool>(ChCur->Primary));
+      ChCur = ChCur->Primary.get();
+    }
+    CHECK(ChCur->Id == 1);
+    CHECK(!static_cast<bool>(ChCur->Primary));
+  }
+
+  // 2. Struct tier: depth 33 rejects immediately with max_depth error (no 2^33 backtracking).
+  {
+    FDepthTreeNode Node;
+    Node.Id = 888;
+    Node.Name = FString(TEXT("stale-node"));
+    Node.Primary = FDepthTreeNode{.Id = 444};
+
+    const auto T0 = std::chrono::steady_clock::now();
+    auto Dec = omnibuf::unreal::Unmarshal(Depth33Bytes, Node);
+    const auto ElapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - T0)
+            .count();
+    CHECK(!Dec.ok());
+    CHECK(Dec.error().find("max_depth") != std::string::npos);
+    CHECK(ElapsedMs < 100);
+  }
+
+  // 3. Struct tier marshal: depth 33 tree is also rejected with max_depth error.
+  {
+    FDepthTreeNode Root;
+    FDepthTreeNode* Cur = &Root;
+    for (int d = 0; d < 33; ++d) {
+      Cur = &Cur->Primary.emplace();
+    }
+    Cur->Id = 1;
+    auto Enc = omnibuf::unreal::MarshalToVector(Root);
+    CHECK(!Enc.ok());
+    CHECK(Enc.error().find("max_depth") != std::string::npos);
+  }
+
+  // 4. Blind tier + Blueprint / SaveGame plugin tier: depth 32 accepted, depth 33 rejected.
+  {
+    CHECK(omnibuf::decode_blind(Depth32Bytes).ok());
+    auto Blind33 = omnibuf::decode_blind(Depth33Bytes);
+    CHECK(!Blind33.ok());
+    CHECK(Blind33.error().find("max_depth") != std::string::npos);
+
+    const TArray<uint8> Ue32 = omnibuf::unreal::ToByteArray(Depth32Bytes);
+    const TArray<uint8> Ue33 = omnibuf::unreal::ToByteArray(Depth33Bytes);
+    FString Json32;
+    FString Err;
+    CHECK(UOmniBufBlueprintLibrary::ValidateOmniBufPacket(Ue32, Err));
+    CHECK(UOmniBufBlueprintLibrary::DecodeBlindToJson(Ue32, Json32, Err));
+    CHECK(!Json32.IsEmpty());
+
+    TArray<uint8> ReEncoded32;
+    CHECK(UOmniBufBlueprintLibrary::EncodeJsonToOmniBuf(Json32, ReEncoded32, Err, false));
+    CHECK(UOmniBufBlueprintLibrary::ValidateOmniBufPacket(ReEncoded32, Err));
+
+    FString Json33;
+    CHECK(!UOmniBufBlueprintLibrary::ValidateOmniBufPacket(Ue33, Err));
+    CHECK(!Err.IsEmpty());
+    CHECK(!UOmniBufBlueprintLibrary::DecodeBlindToJson(Ue33, Json33, Err));
+    CHECK(!Err.IsEmpty());
+
+    // Depth-33 JSON input must also be rejected by StrictJsonParser.
+    std::string DeepJson = "{\"id\":1}";
+    for (int d = 0; d < 33; ++d) {
+      DeepJson = "{\"p\":" + DeepJson + "}";
+    }
+    auto DeepFStr = omnibuf::unreal::FromUtf8(DeepJson);
+    CHECK(DeepFStr.ok());
+    TArray<uint8> BadJsonPkt;
+    CHECK(!UOmniBufBlueprintLibrary::EncodeJsonToOmniBuf(DeepFStr.value(), BadJsonPkt, Err, false));
+    CHECK(!Err.IsEmpty());
+
+    // SaveGame opaque validator enforces the same MaxDepth=32 boundary.
+    CHECK(omnibuf::unreal::FOmniBufSaveHelper::ReadHeaderMetadataOpaque(Depth32Bytes).ok());
+    CHECK(!omnibuf::unreal::FOmniBufSaveHelper::ReadHeaderMetadataOpaque(Depth33Bytes).ok());
+  }
+
+  // 5. Non-canonical valid depth-32 tree with out-of-order fields [Primary (4), Id (1)] at EVERY
+  //    level must decode in linear time without canonical-to-slow backtracking blowup.
+  {
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 1, omnibuf::WireUint);
+    omnibuf::append_varint(Pkt, 33);
+    for (int d = 31; d >= 0; --d) {
+      std::vector<uint8_t> Wrapped;
+      omnibuf::append_tag(Wrapped, 4, omnibuf::WireSubMsg);
+      omnibuf::append_varint(Wrapped, Pkt.size());
+      Wrapped.insert(Wrapped.end(), Pkt.begin(), Pkt.end());
+      omnibuf::append_tag(Wrapped, 1, omnibuf::WireUint);
+      omnibuf::append_varint(Wrapped, static_cast<uint64_t>(d + 1));
+      Pkt = std::move(Wrapped);
+    }
+
+    FDepthTreeNode Out;
+    Out.Id = 9999;
+    Out.Name = FString(TEXT("stale"));
+    Out.Primary = FDepthTreeNode{.Id = 7777};
+
+    const auto T0 = std::chrono::steady_clock::now();
+    auto Dec = omnibuf::unreal::Unmarshal(Pkt, Out);
+    const auto ElapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - T0)
+            .count();
+    CHECK(Dec.ok());
+    CHECK(ElapsedMs < 100);
+    CHECK(Out.Name.IsEmpty());
+
+    const FDepthTreeNode* Cur = &Out;
+    for (int d = 0; d < 32; ++d) {
+      CHECK(Cur->Id == static_cast<uint32>(d + 1));
+      CHECK(static_cast<bool>(Cur->Primary));
+      Cur = Cur->Primary.get();
+    }
+    CHECK(Cur->Id == 33);
+    CHECK(!static_cast<bool>(Cur->Primary));
+  }
+
+  // 6. Duplicate submessage fields across canonical->slow resumption preserve merge semantics
+  //    and clear stale fields from the pre-populated destination struct.
+  {
+    std::vector<uint8_t> SubA;
+    omnibuf::append_tag(SubA, 2, omnibuf::WireString);
+    omnibuf::append_varint(SubA, 5);
+    SubA.insert(SubA.end(), {'a', 'l', 'p', 'h', 'a'});
+
+    std::vector<uint8_t> SubB;
+    omnibuf::append_tag(SubB, 3, omnibuf::WireSint);
+    omnibuf::append_varint(SubB, omnibuf::encode_zigzag(-42));
+
+    std::vector<uint8_t> Pkt;
+    omnibuf::append_tag(Pkt, 4, omnibuf::WireSubMsg);
+    omnibuf::append_varint(Pkt, SubA.size());
+    Pkt.insert(Pkt.end(), SubA.begin(), SubA.end());
+    omnibuf::append_tag(Pkt, 4, omnibuf::WireSubMsg);
+    omnibuf::append_varint(Pkt, SubB.size());
+    Pkt.insert(Pkt.end(), SubB.begin(), SubB.end());
+
+    FDepthTreeNode Out;
+    Out.Id = 999;
+    Out.Primary = FDepthTreeNode{.Id = 444, .Weight = 123};
+    CHECK(omnibuf::unreal::Unmarshal(Pkt, Out).ok());
+    CHECK(Out.Id == 0);
+    CHECK(static_cast<bool>(Out.Primary));
+    CHECK(Out.Primary->Id == 0);
+    CHECK(Out.Primary->Name == FString(TEXT("alpha")));
+    CHECK(Out.Primary->Weight == -42);
+  }
+}
+
 void TestModuleLifecycle() {
   FOmniBufModule Module;
   Module.StartupModule();
@@ -653,6 +950,7 @@ int main() {
   RUN_TEST(TestSimdUtf16AsciiBoundaries);
   RUN_TEST(TestSimdBulkArraysAndCanonicalFallback);
   RUN_TEST(TestBoundedReserveOnLargeInvalidContainers);
+  RUN_TEST(TestTreeNodeMaxDepthAndNoExponentialBacktracking);
   RUN_TEST(TestModuleLifecycle);
 
   std::printf("\nRan %d tests: %d passed, %d failed\n", g_tests_run, g_tests_run - g_tests_failed,

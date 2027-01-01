@@ -270,7 +270,7 @@ class StrictJsonParser {
   }
 
   [[nodiscard]] Result<JsonArray> ParseArray(int Depth) {
-    if (Depth + 1 > MAX_CONTAINER_DEPTH) {
+    if (Depth > MAX_CONTAINER_DEPTH) {
       return Error{"omnibuf: JSON nesting depth exceeds MAX_CONTAINER_DEPTH"};
     }
     ++Pos_;  // '['
@@ -302,7 +302,7 @@ class StrictJsonParser {
   }
 
   [[nodiscard]] Result<JsonObject> ParseObject(int Depth) {
-    if (Depth + 1 > MAX_CONTAINER_DEPTH) {
+    if (Depth > MAX_CONTAINER_DEPTH) {
       return Error{"omnibuf: JSON nesting depth exceeds MAX_CONTAINER_DEPTH"};
     }
     ++Pos_;  // '{'

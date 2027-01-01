@@ -3652,14 +3652,18 @@ template <uint32_t FieldNum>
   }
 }
 
-template <typename FD, typename T>
+template <size_t Idx, typename FD, typename T, size_t SeenWords>
 [[nodiscard]] inline bool step_canonical_ue_field(std::span<const uint8_t> data, size_t& pos,
-                                                  T& msg, int depth, DecodeState& state,
-                                                  bool is_fresh) {
+                                                  T& msg, int depth,
+                                                  std::array<uint64_t, SeenWords>& seen_words,
+                                                  DecodeState& state, bool is_fresh,
+                                                  const char*& err_out) {
   using FieldT = std::remove_cvref_t<decltype(msg.*(FD::member))>;
   constexpr uint32_t kFnum = FD::number;
   constexpr WireOverride kOv = FD::wire_override;
   constexpr WireOverride kKeyOv = FD::key_wire_override;
+  constexpr size_t kWordIdx = Idx / 64;
+  constexpr uint64_t kBit = uint64_t{1} << (Idx % 64);
   FieldT& field_ref = msg.*(FD::member);
   const uint8_t* base = data.data();
   const size_t n = data.size();
@@ -3668,6 +3672,7 @@ template <typename FD, typename T>
     bool val = false;
     if (match_canonical_bool_tag<kFnum>(base, n, pos, val)) {
       field_ref = val;
+      seen_words[kWordIdx] |= kBit;
       return true;
     }
     if (!is_fresh)
@@ -3684,6 +3689,7 @@ template <typename FD, typename T>
         } else {
           field_ref = val;
         }
+        seen_words[kWordIdx] |= kBit;
         return true;
       }
       if (!is_fresh)
@@ -3697,20 +3703,27 @@ template <typename FD, typename T>
 
     if constexpr (IsSubMsgLikeV<FieldT>) {
       const auto sub_res = read_len_slice_fast(data, pos, 0);
-      if (!sub_res) [[unlikely]]
+      if (!sub_res) [[unlikely]] {
+        err_out = sub_res.err;
         return false;
+      }
       const char* err =
           decode_ue_submsg_body(sub_res.span(), field_ref, depth + 1, false, state, is_fresh);
-      if (err != nullptr) [[unlikely]]
+      if (err != nullptr) [[unlikely]] {
+        err_out = err;
         return false;
+      }
+      seen_words[kWordIdx] |= kBit;
       pos = sub_res.next_pos;
       return true;
     } else if constexpr (IsOptionalLikeV<FieldT>) {
       using Inner = typename UnrealPointee<FieldT>::type;
       if constexpr (IsSubMsgLikeV<Inner>) {
         const auto sub_res = read_len_slice_fast(data, pos, 0);
-        if (!sub_res) [[unlikely]]
+        if (!sub_res) [[unlikely]] {
+          err_out = sub_res.err;
           return false;
+        }
         bool fresh_sub = false;
         if (!static_cast<bool>(field_ref)) {
           if constexpr (IsTOptional<FieldT>::value) {
@@ -3722,16 +3735,23 @@ template <typename FD, typename T>
         }
         const char* err =
             decode_ue_submsg_body(sub_res.span(), *field_ref, depth + 1, false, state, fresh_sub);
-        if (err != nullptr) [[unlikely]]
+        if (err != nullptr) [[unlikely]] {
+          err_out = err;
           return false;
+        }
+        seen_words[kWordIdx] |= kBit;
         pos = sub_res.next_pos;
         return true;
       } else if constexpr (IsAnySequenceV<Inner>) {
-        if (depth + 1 > state.opts.max_depth) [[unlikely]]
+        if (depth + 1 > state.opts.max_depth) [[unlikely]] {
+          err_out = "omnibuf: array nesting depth exceeds max_depth";
           return false;
+        }
         const auto body_res = read_len_slice_fast(data, pos, 2);
-        if (!body_res) [[unlikely]]
+        if (!body_res) [[unlikely]] {
+          err_out = body_res.err;
           return false;
+        }
         if (!static_cast<bool>(field_ref)) {
           if constexpr (IsTOptional<FieldT>::value) {
             field_ref.Emplace();
@@ -3743,16 +3763,23 @@ template <typename FD, typename T>
         }
         const char* err =
             decode_ue_sequence_body<kOv, kKeyOv>(body_res.span(), *field_ref, depth + 1, state);
-        if (err != nullptr) [[unlikely]]
+        if (err != nullptr) [[unlikely]] {
+          err_out = err;
           return false;
+        }
+        seen_words[kWordIdx] |= kBit;
         pos = body_res.next_pos;
         return true;
       } else if constexpr (IsAnyMapContainerV<Inner>) {
-        if (depth + 1 > state.opts.max_depth) [[unlikely]]
+        if (depth + 1 > state.opts.max_depth) [[unlikely]] {
+          err_out = "omnibuf: map nesting depth exceeds max_depth";
           return false;
+        }
         const auto body_res = read_len_slice_fast(data, pos, 3);
-        if (!body_res) [[unlikely]]
+        if (!body_res) [[unlikely]] {
+          err_out = body_res.err;
           return false;
+        }
         if (!static_cast<bool>(field_ref)) {
           if constexpr (IsTOptional<FieldT>::value) {
             field_ref.Emplace();
@@ -3764,28 +3791,36 @@ template <typename FD, typename T>
         }
         const char* err =
             decode_ue_map_body<kOv, kKeyOv>(body_res.span(), *field_ref, depth + 1, state);
-        if (err != nullptr) [[unlikely]]
+        if (err != nullptr) [[unlikely]] {
+          err_out = err;
           return false;
+        }
+        seen_words[kWordIdx] |= kBit;
         pos = body_res.next_pos;
         return true;
       } else {
         Inner tmp{};
         const auto res = decode_ue_scalar_payload<Inner, kOv>(data, pos, tmp);
-        if (!res) [[unlikely]]
+        if (!res) [[unlikely]] {
+          err_out = res.err;
           return false;
+        }
         if constexpr (IsTOptional<FieldT>::value) {
           field_ref.Emplace(std::move(tmp));
         } else {
           field_ref = std::move(tmp);
         }
+        seen_words[kWordIdx] |= kBit;
         pos = res.pos;
         return true;
       }
     } else if constexpr (IsSmartPtrLikeV<FieldT>) {
       using Inner = typename UnrealPointee<FieldT>::type;
       const auto sub_res = read_len_slice_fast(data, pos, 0);
-      if (!sub_res) [[unlikely]]
+      if (!sub_res) [[unlikely]] {
+        err_out = sub_res.err;
         return false;
+      }
       bool fresh_sub = false;
       if (!static_cast<bool>(field_ref)) {
         if constexpr (IsTUniquePtr<FieldT>::value) {
@@ -3799,74 +3834,86 @@ template <typename FD, typename T>
       }
       const char* err =
           decode_ue_submsg_body(sub_res.span(), *field_ref, depth + 1, false, state, fresh_sub);
-      if (err != nullptr) [[unlikely]]
+      if (err != nullptr) [[unlikely]] {
+        err_out = err;
         return false;
+      }
+      seen_words[kWordIdx] |= kBit;
       pos = sub_res.next_pos;
       return true;
     } else if constexpr (IsAnySequenceV<FieldT>) {
-      if (depth + 1 > state.opts.max_depth) [[unlikely]]
+      if (depth + 1 > state.opts.max_depth) [[unlikely]] {
+        err_out = "omnibuf: array nesting depth exceeds max_depth";
         return false;
+      }
       const auto body_res = read_len_slice_fast(data, pos, 2);
-      if (!body_res) [[unlikely]]
+      if (!body_res) [[unlikely]] {
+        err_out = body_res.err;
         return false;
+      }
       if (!is_fresh)
         clear_ue_member(field_ref);
       const char* err =
           decode_ue_sequence_body<kOv, kKeyOv>(body_res.span(), field_ref, depth + 1, state);
-      if (err != nullptr) [[unlikely]]
+      if (err != nullptr) [[unlikely]] {
+        err_out = err;
         return false;
+      }
+      seen_words[kWordIdx] |= kBit;
       pos = body_res.next_pos;
       return true;
     } else if constexpr (IsAnyMapContainerV<FieldT>) {
-      if (depth + 1 > state.opts.max_depth) [[unlikely]]
+      if (depth + 1 > state.opts.max_depth) [[unlikely]] {
+        err_out = "omnibuf: map nesting depth exceeds max_depth";
         return false;
+      }
       const auto body_res = read_len_slice_fast(data, pos, 3);
-      if (!body_res) [[unlikely]]
+      if (!body_res) [[unlikely]] {
+        err_out = body_res.err;
         return false;
+      }
       if (!is_fresh)
         clear_ue_member(field_ref);
       const char* err =
           decode_ue_map_body<kOv, kKeyOv>(body_res.span(), field_ref, depth + 1, state);
-      if (err != nullptr) [[unlikely]]
+      if (err != nullptr) [[unlikely]] {
+        err_out = err;
         return false;
+      }
+      seen_words[kWordIdx] |= kBit;
       pos = body_res.next_pos;
       return true;
     } else {
       const auto res = decode_ue_scalar_payload<FieldT, kOv>(data, pos, field_ref);
-      if (!res) [[unlikely]]
+      if (!res) [[unlikely]] {
+        err_out = res.err;
         return false;
+      }
+      seen_words[kWordIdx] |= kBit;
       pos = res.pos;
       return true;
     }
   }
 }
 
-template <typename Tuple, typename T, size_t... Is>
-[[nodiscard]] inline bool try_decode_ue_canonical_fast_impl(std::span<const uint8_t> data, T& msg,
-                                                            int depth, DecodeState& state,
-                                                            bool is_fresh,
-                                                            std::index_sequence<Is...>) {
-  size_t pos = 0;
-  const bool ok = (step_canonical_ue_field<std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>>(
-                       data, pos, msg, depth, state, is_fresh) &&
-                   ...);
-  return ok && pos == data.size();
+template <typename Tuple, typename T, size_t SeenWords, size_t... Is>
+[[nodiscard]] inline bool try_decode_ue_canonical_fast_impl(
+    std::span<const uint8_t> data, size_t& pos, T& msg, int depth,
+    std::array<uint64_t, SeenWords>& seen_words, DecodeState& state, bool is_fresh,
+    const char*& err_out, std::index_sequence<Is...>) {
+  return (step_canonical_ue_field<Is, std::remove_cvref_t<std::tuple_element_t<Is, Tuple>>>(
+              data, pos, msg, depth, seen_words, state, is_fresh, err_out) &&
+          ...);
 }
 
-template <typename T>
-[[nodiscard]] inline const char* decode_ue_submsg_body_slow(std::span<const uint8_t> data, T& msg,
-                                                            int depth, bool merge,
-                                                            DecodeState& state, bool is_fresh) {
+template <typename T, size_t SeenWords>
+[[nodiscard]] OMNIBUF_NOINLINE inline const char* decode_ue_submsg_body_slow_loop(
+    std::span<const uint8_t> data, size_t pos, T& msg, int depth,
+    std::array<uint64_t, SeenWords>& seen_words, DecodeState& state, bool clear_unseen) {
   const auto fields = StructTraits<T>::fields();
   using Tuple = std::remove_cvref_t<decltype(fields)>;
   constexpr size_t num_fields = std::tuple_size_v<Tuple>;
-  constexpr size_t kSeenWords = (num_fields == 0) ? 1 : ((num_fields + 63) / 64);
-  std::array<uint64_t, kSeenWords> seen_words{};
-  if (merge) {
-    seen_words.fill(~uint64_t{0});
-  }
 
-  size_t pos = 0;
   const size_t n = data.size();
   const uint8_t* base = data.data();
   while (pos < n) {
@@ -3912,7 +3959,7 @@ template <typename T>
     pos = step_res.pos;
   }
 
-  if (!merge && !is_fresh) {
+  if (clear_unseen) {
     clear_unseen_ue_fields(fields, msg, seen_words, std::make_index_sequence<num_fields>{});
   }
   return nullptr;
@@ -3937,20 +3984,31 @@ template <typename T>
                   "StructTraits<T>::fields() has out-of-range or duplicate field numbers");
     using Tuple = std::remove_cvref_t<decltype(StructTraits<T>::fields())>;
     constexpr size_t num_fields = std::tuple_size_v<Tuple>;
+    constexpr size_t kSeenWords = (num_fields == 0) ? 1 : ((num_fields + 63) / 64);
+    std::array<uint64_t, kSeenWords> seen_words{};
     if constexpr (num_fields > 0 &&
                   ue_fields_strictly_ascending<Tuple>(std::make_index_sequence<num_fields>{})) {
       if (!merge) [[likely]] {
-        const size_t saved_elements = state.total_elements;
-        if (try_decode_ue_canonical_fast_impl<Tuple>(data, msg, depth, state, is_fresh,
-                                                     std::make_index_sequence<num_fields>{}))
-            [[likely]] {
+        size_t pos = 0;
+        const char* err = nullptr;
+        if (!try_decode_ue_canonical_fast_impl<Tuple>(
+                data, pos, msg, depth, seen_words, state, is_fresh, err,
+                std::make_index_sequence<num_fields>{})) [[unlikely]] {
+          return err;
+        }
+        if (pos == data.size()) [[likely]] {
           return nullptr;
         }
-        state.total_elements = saved_elements;
-        return decode_ue_submsg_body_slow(data, msg, depth, false, state, false);
+        // Unseen fields were already cleared during the canonical pass (or msg was fresh).
+        // Resume the general decoder at pos with seen_words intact so each byte is visited once.
+        return decode_ue_submsg_body_slow_loop(data, pos, msg, depth, seen_words, state, false);
       }
     }
-    return decode_ue_submsg_body_slow(data, msg, depth, merge, state, is_fresh);
+    if (merge) {
+      seen_words.fill(~uint64_t{0});
+    }
+    return decode_ue_submsg_body_slow_loop(data, 0, msg, depth, seen_words, state,
+                                           !merge && !is_fresh);
   }
 }
 
