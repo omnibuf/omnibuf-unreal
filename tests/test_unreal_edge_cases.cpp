@@ -186,15 +186,15 @@ void TestUtf16WideningAndInvalidUtf8EdgeCases() {
 
   // Invalid UTF-8 sequences rejected by FromUtf8.
   const std::string_view BadUtf8Cases[] = {
-      std::string_view("\x80", 1),          // lone continuation
-      std::string_view("\xC0\xAF", 2),      // overlong 2-byte
-      std::string_view("\xE0\x80\xAF", 3),  // overlong 3-byte
-      std::string_view("\xED\xA0\x80", 3),  // high surrogate
-      std::string_view("\xED\xBF\xBF", 3),  // low surrogate
+      std::string_view("\x80", 1),              // lone continuation
+      std::string_view("\xC0\xAF", 2),          // overlong 2-byte
+      std::string_view("\xE0\x80\xAF", 3),      // overlong 3-byte
+      std::string_view("\xED\xA0\x80", 3),      // high surrogate
+      std::string_view("\xED\xBF\xBF", 3),      // low surrogate
       std::string_view("\xF4\x90\x80\x80", 4),  // above U+10FFFF
-      std::string_view("\xC2", 1),          // truncated 2-byte
-      std::string_view("\xE2\x82", 2),      // truncated 3-byte
-      std::string_view("\xF0\x9F\x9A", 3),  // truncated 4-byte
+      std::string_view("\xC2", 1),              // truncated 2-byte
+      std::string_view("\xE2\x82", 2),          // truncated 3-byte
+      std::string_view("\xF0\x9F\x9A", 3),      // truncated 4-byte
   };
   for (std::string_view Bad : BadUtf8Cases) {
     CHECK(!omnibuf::unreal::FromUtf8(Bad).ok());
