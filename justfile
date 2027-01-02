@@ -17,7 +17,7 @@ test: build
 # Build and run tests under AddressSanitizer and UndefinedBehaviorSanitizer
 test-sanitizers:
     cmake -B build-san -DCMAKE_BUILD_TYPE=Debug -DOMNIBUF_ENABLE_SANITIZERS=ON
-    cmake --build build-san --target test_unreal_adapters conformance_unreal -j
+    cmake --build build-san --target test_unreal_adapters test_unreal_edge_cases conformance_unreal -j
     ctest --test-dir build-san --output-on-failure
 
 # Run the language-independent OmniBuf conformance suite (blind + Unreal struct tiers)

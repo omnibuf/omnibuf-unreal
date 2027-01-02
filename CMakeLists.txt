@@ -65,6 +65,11 @@ add_executable(test_unreal_adapters tests/test_unreal_adapters.cpp)
 omnibuf_configure_target(test_unreal_adapters)
 add_test(NAME test_unreal_adapters COMMAND test_unreal_adapters)
 
+# Targeted edge-case test suite for encoder/decoder/opaque/UTF-16/malformed wire paths.
+add_executable(test_unreal_edge_cases tests/test_unreal_edge_cases.cpp)
+omnibuf_configure_target(test_unreal_edge_cases)
+add_test(NAME test_unreal_edge_cases COMMAND test_unreal_edge_cases)
+
 # Cross-language conformance adapter (blind + Unreal struct tiers).
 add_executable(conformance_unreal tests/conformance_unreal.cpp)
 omnibuf_configure_target(conformance_unreal)
