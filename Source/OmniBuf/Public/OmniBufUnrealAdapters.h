@@ -1063,8 +1063,9 @@ template <typename T>
   return narrow_utf16_ascii_simd_long(SrcBytes, Dst, Count);
 }
 
-[[nodiscard]] inline bool widen_ascii_utf16_simd(const uint8_t* Src, uint8_t* DstBytes,
-                                                 size_t Count) noexcept {
+[[nodiscard]] OMNIBUF_NOINLINE inline bool widen_ascii_utf16_simd_long(
+    const uint8_t* OMNIBUF_RESTRICT Src, uint8_t* OMNIBUF_RESTRICT DstBytes,
+    size_t Count) noexcept {
   size_t i = 0;
   while (i + 64 <= Count) {
     const uint8x16_t V0 = vld1q_u8(Src + i);
@@ -1085,38 +1086,77 @@ template <typename T>
     vst1q_u8(Out + 112, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V3))));
     i += 64;
   }
-  while (i + 32 <= Count) {
-    const uint8x16_t V0 = vld1q_u8(Src + i);
-    const uint8x16_t V1 = vld1q_u8(Src + i + 16);
-    if (vmaxvq_u8(vorrq_u8(V0, V1)) >= 0x80u) [[unlikely]] {
+  if (i < Count) {
+    const size_t Tail = Count - 64;
+    const uint8x16_t V0 = vld1q_u8(Src + Tail);
+    const uint8x16_t V1 = vld1q_u8(Src + Tail + 16);
+    const uint8x16_t V2 = vld1q_u8(Src + Tail + 32);
+    const uint8x16_t V3 = vld1q_u8(Src + Tail + 48);
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(V0, V1), vorrq_u8(V2, V3))) >= 0x80u) [[unlikely]] {
       return false;
     }
-    uint8_t* Out = DstBytes + i * 2;
+    uint8_t* Out = DstBytes + Tail * 2;
     vst1q_u8(Out, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V0))));
     vst1q_u8(Out + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V0))));
     vst1q_u8(Out + 32, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V1))));
     vst1q_u8(Out + 48, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V1))));
-    i += 32;
+    vst1q_u8(Out + 64, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V2))));
+    vst1q_u8(Out + 80, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V2))));
+    vst1q_u8(Out + 96, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V3))));
+    vst1q_u8(Out + 112, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V3))));
   }
-  while (i + 16 <= Count) {
-    const uint8x16_t V0 = vld1q_u8(Src + i);
-    if (vmaxvq_u8(V0) >= 0x80u) [[unlikely]] {
+  return true;
+}
+
+[[nodiscard]] OMNIBUF_ALWAYS_INLINE inline bool widen_ascii_utf16_simd(
+    const uint8_t* OMNIBUF_RESTRICT Src, uint8_t* OMNIBUF_RESTRICT DstBytes,
+    size_t Count) noexcept {
+  if (Count <= 16) {
+    if (Count >= 8) {
+      const uint8x8_t V0 = vld1_u8(Src);
+      const uint8x8_t V1 = vld1_u8(Src + Count - 8);
+      if (vmaxv_u8(vorr_u8(V0, V1)) >= 0x80u) [[unlikely]] {
+        return false;
+      }
+      vst1q_u8(DstBytes, vreinterpretq_u8_u16(vmovl_u8(V0)));
+      vst1q_u8(DstBytes + (Count - 8) * 2, vreinterpretq_u8_u16(vmovl_u8(V1)));
+      return true;
+    }
+    return widen_ascii_utf16_swar(Src, DstBytes, Count);
+  }
+  if (Count <= 32) {
+    const uint8x16_t V0 = vld1q_u8(Src);
+    const uint8x16_t V1 = vld1q_u8(Src + Count - 16);
+    if (vmaxvq_u8(vorrq_u8(V0, V1)) >= 0x80u) [[unlikely]] {
       return false;
     }
-    uint8_t* Out = DstBytes + i * 2;
-    vst1q_u8(Out, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V0))));
-    vst1q_u8(Out + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V0))));
-    i += 16;
+    vst1q_u8(DstBytes, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V0))));
+    vst1q_u8(DstBytes + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V0))));
+    uint8_t* Out1 = DstBytes + (Count - 16) * 2;
+    vst1q_u8(Out1, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V1))));
+    vst1q_u8(Out1 + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V1))));
+    return true;
   }
-  if (i + 8 <= Count) {
-    const uint8x8_t V0 = vld1_u8(Src + i);
-    if (vmaxv_u8(V0) >= 0x80u) [[unlikely]] {
+  if (Count <= 64) {
+    const uint8x16_t V0 = vld1q_u8(Src);
+    const uint8x16_t V1 = vld1q_u8(Src + 16);
+    const uint8x16_t V2 = vld1q_u8(Src + Count - 32);
+    const uint8x16_t V3 = vld1q_u8(Src + Count - 16);
+    if (vmaxvq_u8(vorrq_u8(vorrq_u8(V0, V1), vorrq_u8(V2, V3))) >= 0x80u) [[unlikely]] {
       return false;
     }
-    vst1q_u8(DstBytes + i * 2, vreinterpretq_u8_u16(vmovl_u8(V0)));
-    i += 8;
+    vst1q_u8(DstBytes, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V0))));
+    vst1q_u8(DstBytes + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V0))));
+    vst1q_u8(DstBytes + 32, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V1))));
+    vst1q_u8(DstBytes + 48, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V1))));
+    uint8_t* Out2 = DstBytes + (Count - 32) * 2;
+    vst1q_u8(Out2, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V2))));
+    vst1q_u8(Out2 + 16, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V2))));
+    vst1q_u8(Out2 + 32, vreinterpretq_u8_u16(vmovl_u8(vget_low_u8(V3))));
+    vst1q_u8(Out2 + 48, vreinterpretq_u8_u16(vmovl_u8(vget_high_u8(V3))));
+    return true;
   }
-  return widen_ascii_utf16_swar(Src + i, DstBytes + i * 2, Count - i);
+  return widen_ascii_utf16_simd_long(Src, DstBytes, Count);
 }
 
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)

@@ -569,17 +569,65 @@ struct OneofSubmsgResult {
 [[nodiscard]] inline std::pair<std::span<const uint8_t>, bool> locate_last_submsg_slice(
     std::span<const uint8_t> packet,
     uint32_t field_num) noexcept {
+  if (field_num == 0) [[unlikely]] return {{}, false};
   std::span<const uint8_t> last{};
   bool found = false;
+  const size_t n = packet.size();
+  const uint8_t* const base = packet.data();
   size_t pos = 0;
-  while (true) {
-    const auto res = next_container_field_fast(packet, pos, field_num, WireSubMsg, 0);
-    if (!res.valid) return {{}, false};
-    if (!res.matched) return {last, found};
-    last = res.body;
-    found = true;
-    pos = res.next_pos;
+
+  while (pos < n) {
+    uint32_t fnum = 0;
+    uint8_t wt = 0;
+    const uint8_t b0 = base[pos];
+    if ((b0 & 1u) != 0) [[likely]] {
+      fnum = static_cast<uint32_t>(b0 >> 5);
+      wt = static_cast<uint8_t>((b0 >> 1) & 0x0Fu);
+      ++pos;
+    } else if ((b0 & 2u) != 0 && pos + 2 <= n) {
+      const uint16_t u = static_cast<uint16_t>(read_u16_le(base + pos) >> 2);
+      fnum = static_cast<uint32_t>(u >> 4);
+      wt = static_cast<uint8_t>(u & 0x0Fu);
+      pos += 2;
+    } else {
+      const auto [tag, tn] = decode_varint(packet.subspan(pos));
+      if (tn == 0 || (tag >> 4) > MAX_FIELD_NUMBER) [[unlikely]] return {{}, false};
+      fnum = static_cast<uint32_t>(tag >> 4);
+      wt = static_cast<uint8_t>(tag & 0x0Fu);
+      pos += tn;
+    }
+
+    if (fnum == 0 && wt != WireSubMsg) [[unlikely]] return {{}, false};
+    if (fnum == field_num && wt == WireSubMsg) {
+      if (pos >= n) [[unlikely]] return {{}, false};
+      const uint8_t lb = base[pos];
+      size_t len = 0;
+      if ((lb & 1u) != 0) [[likely]] {
+        len = static_cast<size_t>(lb >> 1);
+        ++pos;
+      } else if ((lb & 2u) != 0 && pos + 2 <= n) {
+        len = static_cast<size_t>(read_u16_le(base + pos) >> 2);
+        pos += 2;
+      } else {
+        const auto [b_len, bn] = decode_varint(packet.subspan(pos));
+        if (bn == 0 || b_len > static_cast<uint64_t>(n - (pos + bn))) [[unlikely]] {
+          return {{}, false};
+        }
+        pos += bn;
+        len = static_cast<size_t>(b_len);
+      }
+      if (len > n - pos) [[unlikely]] return {{}, false};
+      last = std::span<const uint8_t>(base + pos, len);
+      found = true;
+      pos += len;
+      continue;
+    }
+
+    const auto skip_res = fast_skip_value(packet, pos, wt);
+    if (!skip_res.ok) [[unlikely]] return {{}, false};
+    pos = skip_res.next_pos;
   }
+  return {last, found};
 }
 
 [[nodiscard]] inline Result<std::optional<std::span<const uint8_t>>> try_locate_last_submsg_slice(

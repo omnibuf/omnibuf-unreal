@@ -434,9 +434,24 @@ struct SkipResult {
     case WireArray:
     case WireMap:
     case WireExtended: {
-      if (pos >= n) return {};
+      if (pos >= n) [[unlikely]] return {};
+      const uint8_t* const p = packet.data() + pos;
+      const uint8_t lb = p[0];
+      if ((lb & 1u) != 0) [[likely]] {
+        const size_t len = static_cast<size_t>(lb >> 1);
+        const size_t rem = n - pos - 1;
+        if (len > rem) [[unlikely]] return {};
+        return {pos + 1 + len, true};
+      }
+      if ((lb & 2u) != 0) {
+        if (n - pos < 2) [[unlikely]] return {};
+        const size_t len = static_cast<size_t>(read_u16_le(p) >> 2);
+        const size_t rem = n - pos - 2;
+        if (len > rem) [[unlikely]] return {};
+        return {pos + 2 + len, true};
+      }
       const auto [b_len, bn] = decode_varint(packet.subspan(pos));
-      if (bn == 0 || b_len > static_cast<uint64_t>(n - (pos + bn))) {
+      if (bn == 0 || b_len > static_cast<uint64_t>(n - (pos + bn))) [[unlikely]] {
         return {};
       }
       return {pos + bn + static_cast<size_t>(b_len), true};
